@@ -1,0 +1,100 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/emulation.test.ts
+
+test "upstream emulation: viewport getter/setter, mobile, touch, landscape, and DPR media queries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            p.set_viewport_options(mut b, Viewport { width: 123i64, height: 456i64 })?
+            let .Some(vp) = p.viewport() else { fail Error.NotFound { message: "expected viewport" } }
+            assert vp.width == 123i64 && vp.height == 456i64
+            assert (p.evaluate(mut b, "window.innerWidth")?.as_i64() ?? 0i64) == 123i64
+
+            // Mobile + touch emulation (iPhone 6: 375x667, mobile=true, has_touch=true)
+            let _ = p.goto(mut b, "$prefix/mobile.html")?
+            assert !(p.evaluate(mut b, "'ontouchstart' in window")?.as_bool() ?? true)
+            p.set_viewport_options(mut b, Viewport { width: 375i64, height: 667i64, device_scale_factor: 2.0, is_mobile: true, has_touch: true })?
+            assert (p.evaluate(mut b, "window.innerWidth")?.as_i64() ?? 0i64) == 375i64
+            assert p.evaluate(mut b, "'ontouchstart' in window")?.as_bool() ?? false
+
+            // Landscape orientation
+            p.set_viewport_options(mut b, Viewport { width: 667i64, height: 375i64, device_scale_factor: 2.0, is_mobile: true, has_touch: true, is_landscape: true })?
+            assert (p.evaluate(mut b, "screen.orientation.type")?.as_str() ?? "") == "landscape-primary"
+
+            // Detectable by Modernizr (detect-touch.html)
+            let _ = p.goto(mut b, "$prefix/detect-touch.html")?
+            assert (p.evaluate(mut b, "document.body.textContent.trim()")?.as_str() ?? "") == "YES"
+            p.set_viewport_options(mut b, Viewport { width: 800i64, height: 600i64, has_touch: false })?
+            let _ = p.goto(mut b, "$prefix/detect-touch.html")?
+            assert (p.evaluate(mut b, "document.body.textContent.trim()")?.as_str() ?? "") == "NO"
+
+            // DPR media queries (resolution.html)
+            for dpr in [1i64, 2i64, 3i64] {
+                p.set_viewport_options(mut b, Viewport { width: 800i64, height: 600i64, device_scale_factor: dpr.to_f64() })?
+                let _ = p.goto(mut b, "$prefix/resolution.html")?
+                let fs: i64 = p.evaluate(mut b, "parseInt(getComputedStyle(document.querySelector('p')).fontSize, 10)")?.as_i64() ?? 0i64
+                assert fs == dpr
+            }
+        }?
+    }
+}
+
+test "upstream emulation: emulate_media_type and emulate_media_features do not reset each other" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            assert p.evaluate(mut b, "matchMedia('screen').matches")?.as_bool() ?? false
+            assert !(p.evaluate(mut b, "matchMedia('print').matches")?.as_bool() ?? true)
+
+            p.emulate_media_type(mut b, Option.Some("print"))?
+            assert p.evaluate(mut b, "matchMedia('print').matches")?.as_bool() ?? false
+            assert !(p.evaluate(mut b, "matchMedia('screen').matches")?.as_bool() ?? true)
+
+            // Bad media type throws exact Puppeteer message
+            let bad: std.Result<(), Error> = try {
+                p.emulate_media_type(mut b, Option.Some("bad"))?
+                std.Result.Ok(())
+            } catch {
+                e => std.Result.Err(e),
+            }
+            let .Err(err) = bad else { fail Error.Protocol { method: "emulate_media_type", code: -1i64, message: "expected error" } }
+            assert err.message().contains("Unsupported media type: bad")
+
+            // Media features do not reset media type
+            p.emulate_media_features(mut b, [("prefers-reduced-motion", "reduce"), ("prefers-color-scheme", "dark")])?
+            assert p.evaluate(mut b, "matchMedia('print').matches")?.as_bool() ?? false
+            assert p.evaluate(mut b, "matchMedia('(prefers-reduced-motion: reduce)').matches")?.as_bool() ?? false
+            assert p.evaluate(mut b, "matchMedia('(prefers-color-scheme: dark)').matches")?.as_bool() ?? false
+
+            // Resetting media type preserves media features
+            p.emulate_media_type(mut b, Option.None)?
+            assert p.evaluate(mut b, "matchMedia('screen').matches")?.as_bool() ?? false
+            assert p.evaluate(mut b, "matchMedia('(prefers-reduced-motion: reduce)').matches")?.as_bool() ?? false
+        }?
+    }
+}
+
+test "upstream emulation: set_user_agent, emulate_timezone, and set_offline_mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            p.set_user_agent(mut b, "BloodPuppeteer/1.0")?
+            assert (p.evaluate(mut b, "navigator.userAgent")?.as_str() ?? "") == "BloodPuppeteer/1.0"
+
+            p.emulate_timezone(mut b, "America/Jamaica")?
+            assert (p.evaluate(mut b, "Intl.DateTimeFormat().resolvedOptions().timeZone")?.as_str() ?? "") == "America/Jamaica"
+            p.emulate_timezone(mut b, "Pacific/Honolulu")?
+            assert (p.evaluate(mut b, "Intl.DateTimeFormat().resolvedOptions().timeZone")?.as_str() ?? "") == "Pacific/Honolulu"
+
+            p.set_offline_mode(mut b, true)?
+            let off_res: std.Result<Option<HttpResponse>, Error> = try {
+                std.Result.Ok(p.goto(mut b, "$prefix/empty.html", WaitUntil.Load, 5_000u64)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            assert off_res.is_err()
+
+            p.set_offline_mode(mut b, false)?
+            let ok_resp: Option<HttpResponse> = p.goto(mut b, "$prefix/empty.html")?
+            assert ok_resp.is_some()
+        }?
+    }
+}

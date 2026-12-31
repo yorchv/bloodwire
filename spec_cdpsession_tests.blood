@@ -1,0 +1,46 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/cdp/CDPSession.test.ts
+
+test "upstream cdpsession: create, send, events isolation, concurrent detach, post-detach error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            // Basic createCDPSession + send
+            let client: CdpSession = p.create_cdp_session(mut b)?
+            let _ = client.send(mut b, "Runtime.enable")?
+            let _ = client.send(mut b, "Runtime.evaluate", "{\"expression\":\"window.foo = 'bar'\"}")?
+            assert (p.evaluate(mut b, "window.foo")?.as_str() ?? "") == "bar"
+
+            // Independent events on custom session
+            let _ = client.send(mut b, "Network.enable")?
+            let _ = client.drain_events(mut b)
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            let evs: Vec<CdpEvent> = client.drain_events(mut b)
+            let saw_net: bool = false
+            for ev in evs {
+                if ev.method == "Network.requestWillBeSent" {
+                    saw_net = true
+                }
+            }
+            assert saw_net
+
+            // Two concurrent sessions detach without closing the page
+            let second: CdpSession = p.create_cdp_session(mut b)?
+            second.detach(mut b)?
+            client.detach(mut b)?
+
+            // Sending on a detached session must fail
+            let post_detach_ok: bool = try {
+                let _ = client.send(mut b, "Runtime.evaluate", "{\"expression\":\"1\"}")?
+                true
+            } catch {
+                Error.Closed { .. } | Error.Protocol { .. } => false,
+                err => fail err,
+            }
+            assert !post_detach_ok
+
+            // Page remains alive and usable
+            assert (p.evaluate(mut b, "1 + 1")?.as_i64() ?? 0i64) == 2i64
+        }?
+    }
+}

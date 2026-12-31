@@ -1,0 +1,41 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/page.test.ts (Page.exposeFunction)
+
+priv fn test_compute_fn(args: Vec<std.json.Value>) -> std.Result<std.json.Value, str> {
+    if args.len() < 2u64 {
+        return std.Result.Err("expected 2 args")
+    }
+    let a: i64 = args[0].as_i64() ?? 0i64
+    let b: i64 = args[1].as_i64() ?? 0i64
+    std.Result.Ok(std.json.Value.parse(std.text.show(a * b)) catch { std.json.Bad { .. } => std.json.Value.Null })
+}
+
+priv fn test_throw_fn(_args: Vec<std.json.Value>) -> std.Result<std.json.Value, str> {
+    std.Result.Err("WOOF WOOF")
+}
+
+test "upstream expose: exposeFunction computes, propagates errors, survives navigation, and removes cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            p.expose_function(mut b, "compute", test_compute_fn)?
+            let r1: i64 = p.evaluate(mut b, "compute(9, 4)")?.as_i64() ?? 0i64
+            assert r1 == 36i64
+
+            // Propagates Blood Err as rejected JS Error with exact message
+            p.expose_function(mut b, "woof", test_throw_fn)?
+            let msg: str = p.evaluate(mut b, "(async () => { try { await woof(); return ''; } catch (e) { return e.message; } })()")?.as_str() ?? ""
+            assert msg == "WOOF WOOF"
+
+            // Survives navigation to a new document
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            let r2: i64 = p.evaluate(mut b, "compute(6, 7)")?.as_i64() ?? 0i64
+            assert r2 == 42i64
+
+            // remove_exposed_function deletes window.compute
+            p.remove_exposed_function(mut b, "compute")?
+            let kind: str = p.evaluate(mut b, "typeof window.compute")?.as_str() ?? ""
+            assert kind == "undefined"
+        }?
+    }
+}

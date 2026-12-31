@@ -1,0 +1,130 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/page.test.ts
+// (Page.pdf, Page.select, Page.addScriptTag, Page.addStyleTag, Page.authenticate, Page.setGeolocation, Page.setCacheEnabled)
+
+test "upstream page: Page.pdf produces valid %PDF- bytes and accepts pageRanges" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/pdf.html")?
+            let pdf: Vec<u8> = p.pdf(mut b)?
+            assert pdf.len() > 100u64
+            assert pdf[0] == '%' && pdf[1] == 'P' && pdf[2] == 'D' && pdf[3] == 'F' && pdf[4] == '-'
+
+            p.set_content(mut b, "<div style='break-after:page'>1</div><div style='break-after:page'>2</div><div>3</div>")?
+            let ranged: Vec<u8> = p.pdf(mut b, PdfOptions { page_ranges: "1-2,3" })?
+            assert ranged.len() > 100u64 && ranged[0] == '%'
+        }?
+    }
+}
+
+test "upstream page: Page.select single, first-only, multiple, and bubbling events" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/input/select.html")?
+            let s1: Vec<str> = p.select(mut b, "select", ["blue"])?
+            assert s1.len() == 1u64 && s1[0] == "blue"
+            assert (p.evaluate(mut b, "globalThis.result.onInput.join(',')")?.as_str() ?? "") == "blue"
+            assert (p.evaluate(mut b, "globalThis.result.onChange.join(',')")?.as_str() ?? "") == "blue"
+            assert (p.evaluate(mut b, "globalThis.result.onBubblingInput.join(',')")?.as_str() ?? "") == "blue"
+            assert (p.evaluate(mut b, "globalThis.result.onBubblingChange.join(',')")?.as_str() ?? "") == "blue"
+
+            // Single select chooses only first matching option
+            let s2: Vec<str> = p.select(mut b, "select", ["blue", "green", "red"])?
+            assert s2.len() == 1u64 && s2[0] == "blue"
+
+            // Multiple select chooses all matching options
+            let _ = p.evaluate(mut b, "globalThis.makeMultiple()")?
+            let s3: Vec<str> = p.select(mut b, "select", ["blue", "green", "red"])?
+            assert s3.len() == 3u64
+            assert (p.evaluate(mut b, "globalThis.result.onChange.join(',')")?.as_str() ?? "") == "blue,green,red"
+        }?
+    }
+}
+
+test "upstream page: Page.addScriptTag and Page.addStyleTag (url, path, content, errors)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            let bad_s: std.Result<ElementHandle, Error> = try {
+                std.Result.Ok(p.add_script_tag(mut b, ScriptTagOptions {})?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            assert bad_s.is_err()
+
+            // addScriptTag by URL
+            let h1: ElementHandle = p.add_script_tag(mut b, ScriptTagOptions { url: "/injectedfile.js" })?
+            assert (p.evaluate(mut b, "globalThis.__injected")?.as_i64() ?? 0i64) == 42i64
+            h1.dispose(mut p, mut b)?
+
+            // addScriptTag by inline content
+            let h2: ElementHandle = p.add_script_tag(mut b, ScriptTagOptions { content: "globalThis.__inline = 99;" })?
+            assert (p.evaluate(mut b, "globalThis.__inline")?.as_i64() ?? 0i64) == 99i64
+            h2.dispose(mut p, mut b)?
+
+            // addStyleTag by URL
+            let st1: ElementHandle = p.add_style_tag(mut b, StyleTagOptions { url: "/injectedstyle.css" })?
+            let bg1: str = p.evaluate(mut b, "getComputedStyle(document.body).backgroundColor")?.as_str() ?? ""
+            assert bg1 == "rgb(255, 0, 0)"
+            st1.dispose(mut p, mut b)?
+
+            // addStyleTag by file path
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            let css_path: str = "testdata/injectedstyle.css"
+            let st2: ElementHandle = p.add_style_tag(mut b, StyleTagOptions { path: css_path })?
+            let bg2: str = p.evaluate(mut b, "getComputedStyle(document.body).backgroundColor")?.as_str() ?? ""
+            assert bg2 == "rgb(255, 0, 0)"
+            st2.dispose(mut p, mut b)?
+
+            // addStyleTag missing URL throws Could not load style
+            let bad_st: std.Result<ElementHandle, Error> = try {
+                std.Result.Ok(p.add_style_tag(mut b, StyleTagOptions { url: "/nonexistfile.css" })?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            let .Err(st_err) = bad_st else { fail Error.Evaluation { message: "expected style error" } }
+            assert st_err.message().contains("Could not load style")
+        }?
+    }
+}
+
+test "upstream page: Page.authenticate handles HTTP 401 Basic Auth" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let routes: Map<str, SpecRoute> = Map.new()
+        // base64("user:pass") == "dXNlcjpwYXNz"
+        routes.insert("/secret", SpecRoute.BasicAuth { expected_header: "Basic dXNlcjpwYXNz", body: "top-secret-ok" })
+        with_spec_page(move routes) { prefix, mut b, mut p =>
+            p.authenticate(mut b, Option.Some(AuthCredentials { username: "user", password: "pass" }))?
+            let resp: Option<HttpResponse> = p.goto(mut b, "$prefix/secret")?
+            let .Some(r) = resp else { fail Error.NotFound { message: "expected auth response" } }
+            assert r.status == 200i64
+            assert (p.evaluate(mut b, "document.body.textContent")?.as_str() ?? "") == "top-secret-ok"
+        }?
+    }
+}
+
+test "upstream page: Page.setGeolocation, Browser.overridePermissions, setCacheEnabled, setBypassCSP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            b.override_permissions(prefix, ["geolocation"], p.context_id)?
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            p.set_geolocation(mut b, Option.Some(Geolocation { latitude: 10.0, longitude: 20.0 }))?
+            let coords: std.json.Value = p.evaluate(mut b, "new Promise(r => navigator.geolocation.getCurrentPosition(pos => r({ lat: pos.coords.latitude, lon: pos.coords.longitude })))")?
+            assert val_f64(coords, "lat", 0.0) == 10.0 && val_f64(coords, "lon", 0.0) == 20.0
+
+            // Invalid longitude fails validation
+            let bad_geo: std.Result<(), Error> = try {
+                p.set_geolocation(mut b, Option.Some(Geolocation { latitude: 10.0, longitude: 200.0 }))?
+                std.Result.Ok(())
+            } catch {
+                e => std.Result.Err(e),
+            }
+            assert bad_geo.is_err()
+
+            p.set_cache_enabled(mut b, false)?
+            p.set_cache_enabled(mut b, true)?
+            p.set_bypass_csp(mut b, true)?
+        }?
+    }
+}

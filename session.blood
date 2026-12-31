@@ -1,0 +1,54 @@
+namespace bloodwire
+
+/// Attaches a fresh, independent raw CDP session to this page's target (`page.createCDPSession`).
+pub fn Page.create_cdp_session(p: Page, mut b: Browser) -> CdpSession
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let params: str = "{\"targetId\":${json_str(p.target_id)},\"flatten\":true}"
+    let res: std.json.Value = b.send("Target.attachToTarget", params)?
+    let sid: str = val_str(res, "sessionId")
+    if sid.is_empty() {
+        fail Error.Protocol { method: "Target.attachToTarget", code: -1i64, message: "missing sessionId" }
+    }
+    CdpSession {
+        session_id: move sid,
+        target_id: p.target_id.clone(),
+        detached: false,
+    }
+}
+
+/// Sends a raw CDP command over this session (`cdpSession.send`).
+pub fn CdpSession.send(
+    s: CdpSession,
+    mut b: Browser,
+    method: str,
+    params_json: str = "{}",
+    timeout_ms: u64 = 30_000u64,
+) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if s.detached {
+        fail Error.Closed { message: "Protocol error ($method): Session closed. Most likely the target has been closed." }
+    }
+    b.conn.send(Option.Some(s.session_id.clone()), method, params_json, timeout_ms)?
+}
+
+/// Drains buffered CDP events belonging exclusively to this session.
+pub fn CdpSession.drain_events(s: CdpSession, mut b: Browser) -> Vec<CdpEvent> {
+    b.conn.drain_session_events(s.session_id, false)
+}
+
+/// Detaches this CDP session from its target without closing the target (`cdpSession.detach`).
+pub fn CdpSession.detach(mut s: CdpSession, mut b: Browser)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if s.detached {
+        return ()
+    }
+    s.detached = true
+    let _ = b.send("Target.detachFromTarget", "{\"sessionId\":${json_str(s.session_id)}}")?
+    let _ = b.conn.drain_session_events(s.session_id, false)
+}

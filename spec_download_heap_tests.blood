@@ -1,0 +1,92 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/{download,cdp/heapSnapshot}.test.ts
+
+test "upstream download: Browser.set_download_behavior allow downloads file and deny blocks it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_browser(Map.new()) { prefix, mut b =>
+            let now: u64 = std.sys.Clock.now()
+            let dl_dir: str = "/tmp/bloodwire-dl-$now"
+            std.sys.Fs.make_dir_all(dl_dir) catch {
+                std.sys.IoError { .. } => fail Error.Io { message: "failed to create download dir" },
+            }
+
+            // Allow download in a browser context
+            let ctx1: str = b.create_context()?
+            b.set_download_behavior("allow", dl_dir, Option.Some(ctx1.clone()))?
+            let p1: Page = b.new_page(Option.Some(ctx1.clone()))?
+            let _ = p1.goto(mut b, "$prefix/download.html")?
+            p1.click(mut b, "#download")?
+
+            let target_file: str = "$dl_dir/download.txt"
+            let deadline: u64 = deadline_from_ms(5_000u64)
+            let content: str = ""
+            while std.sys.Clock.now() < deadline {
+                if (std.sys.Fs.exists(target_file) ?? false) {
+                    let read_try: str = std.sys.Fs.read_text(target_file) catch {
+                        std.sys.IoError { .. } => "pending",
+                        std.Malformed { .. } => "pending",
+                    }
+                    if read_try != "pending" && !read_try.is_empty() {
+                        content = move read_try
+                        break
+                    }
+                }
+                let _ = b.conn.pump(25u64) catch {
+                    Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => false,
+                }
+            }
+            assert content == "AABBCCDD"
+            b.dispose_context(ctx1)?
+
+            // Deny download in a second context
+            let deny_dir: str = "/tmp/bloodwire-dl-deny-$now"
+            std.sys.Fs.make_dir_all(deny_dir) catch {
+                std.sys.IoError { .. } => fail Error.Io { message: "failed to create deny dir" },
+            }
+            let ctx2: str = b.create_context()?
+            b.set_download_behavior("deny", deny_dir, Option.Some(ctx2.clone()))?
+            let p2: Page = b.new_page(Option.Some(ctx2.clone()))?
+            let _ = p2.goto(mut b, "$prefix/download.html")?
+            p2.click(mut b, "#download")?
+            let _ = b.conn.pump(200u64) catch {
+                Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => false,
+            }
+            assert !(std.sys.Fs.exists("$deny_dir/download.txt") ?? false)
+            b.dispose_context(ctx2)?
+
+            let _ = try { std.sys.Fs.remove_tree(dl_dir)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sys.Fs.remove_tree(deny_dir)?; true } catch { std.sys.IoError { .. } => false }
+        }?
+    }
+}
+
+test "upstream heapsnapshot: capture_heap_snapshot writes valid JSON and rejects bad path" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            let out_path: str = "/tmp/blood-pptr-heap-${std.sys.Clock.now()}.heapsnapshot"
+            let bytes: Vec<u8> = p.capture_heap_snapshot(mut b, out_path)?
+            assert bytes.len() > 1000u64
+            assert (std.sys.Fs.exists(out_path) ?? false)
+
+            let text: str = std.sys.Fs.read_text(out_path) catch {
+                std.sys.IoError { .. } => fail Error.Io { message: "read heap snapshot" },
+                std.Malformed { .. } => fail Error.Json { message: "heap snapshot utf8" },
+            }
+            let _ = try { std.sys.Fs.remove(out_path)?; true } catch { std.sys.IoError { .. } => false }
+            assert text.contains("\"snapshot\"")
+            assert text.contains("\"nodes\"")
+            assert text.contains("\"edges\"")
+
+            // Missing parent directory fails cleanly with Io error
+            let bad_failed: bool = try {
+                let _ = p.capture_heap_snapshot(mut b, "/tmp/blood-nonexistent-dir-999999/heap.heapsnapshot")?
+                false
+            } catch {
+                Error.Io { .. } => true,
+                err => fail err,
+            }
+            assert bad_failed
+        }?
+    }
+}

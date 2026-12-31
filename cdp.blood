@@ -1,0 +1,1311 @@
+namespace bloodwire
+
+priv struct BindingEntry {
+    key: str,
+    call: fn(Vec<std.json.Value>) -> std.Result<std.json.Value, str>,
+}
+
+/// Low-level Chrome DevTools Protocol connection over `FastWs`.
+pub struct CdpConnection {
+    priv ws: FastWs,
+    priv next_id: u64,
+    priv pending_events: Vec<CdpEvent>,
+    priv fetch_routes: Map<str, FetchRoutes>,
+    priv intercept_policies: Map<str, InterceptPolicy>,
+    priv dialog_policies: Map<str, DialogPolicy>,
+    priv auth_credentials: Map<str, AuthCredentials>,
+    priv exposed_bindings: Vec<BindingEntry>,
+    priv heap_chunks: Option<std.bytes.Bytes>,
+    pub ws_url: str,
+    priv closed: bool,
+}
+
+/// Connects to a Chrome DevTools WebSocket endpoint (e.g. `ws://127.0.0.1:9222/devtools/browser/...`).
+pub fn CdpConnection.connect(ws_url: str, timeout_ms: u64 = 10_000u64) -> CdpConnection
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let ws: FastWs = FastWs.connect(ws_url, timeout_ms)?
+    CdpConnection {
+        ws: move ws,
+        next_id: 1u64,
+        pending_events: [],
+        fetch_routes: Map.new(),
+        intercept_policies: Map.new(),
+        dialog_policies: Map.new(),
+        auth_credentials: Map.new(),
+        exposed_bindings: [],
+        heap_chunks: Option.None,
+        ws_url: ws_url.clone(),
+        closed: false,
+    }
+}
+
+/// Registers declarative `Fetch` routes for a CDP session so `Fetch.requestPaused` events
+/// are fulfilled immediately inside the transport pump without deadlocking in-flight commands.
+pub fn CdpConnection.set_fetch_routes(mut c: CdpConnection, session_id: str, move routes: FetchRoutes) {
+    c.fetch_routes.insert(session_id.clone(), move routes)
+}
+
+/// Removes declarative `Fetch` routes for a CDP session.
+pub fn CdpConnection.clear_fetch_routes(mut c: CdpConnection, session_id: str) {
+    let _ = c.fetch_routes.remove(session_id)
+}
+
+/// Registers a generic `InterceptPolicy` for a CDP session.
+pub fn CdpConnection.set_intercept_policy(mut c: CdpConnection, session_id: str, move policy: InterceptPolicy) {
+    c.intercept_policies.insert(session_id.clone(), move policy)
+}
+
+/// Removes any active `InterceptPolicy` for a CDP session.
+pub fn CdpConnection.clear_intercept_policy(mut c: CdpConnection, session_id: str) {
+    let _ = c.intercept_policies.remove(session_id)
+}
+
+/// Registers an automatic dialog policy for a CDP session so `Page.javascriptDialogOpening`
+/// is answered immediately inside the transport pump without deadlocking `Runtime.evaluate`.
+pub fn CdpConnection.set_dialog_policy(mut c: CdpConnection, session_id: str, move policy: DialogPolicy) {
+    c.dialog_policies.insert(session_id.clone(), move policy)
+}
+
+/// Removes any automatic dialog policy for a CDP session.
+pub fn CdpConnection.clear_dialog_policy(mut c: CdpConnection, session_id: str) {
+    let _ = c.dialog_policies.remove(session_id)
+}
+
+/// Registers HTTP Basic/Digest authentication credentials for a CDP session.
+pub fn CdpConnection.set_auth_credentials(mut c: CdpConnection, session_id: str, move creds: AuthCredentials) {
+    c.auth_credentials.insert(session_id.clone(), move creds)
+}
+
+/// Clears HTTP authentication credentials for a CDP session.
+pub fn CdpConnection.clear_auth_credentials(mut c: CdpConnection, session_id: str) {
+    let _ = c.auth_credentials.remove(session_id)
+}
+
+/// Registers a Blood callback for `Runtime.bindingCalled` on `session_id` + `name`.
+pub fn CdpConnection.set_binding(
+    mut c: CdpConnection,
+    session_id: str,
+    name: str,
+    func: fn(Vec<std.json.Value>) -> std.Result<std.json.Value, str>,
+) {
+    let k: str = "$session_id::$name"
+    c.exposed_bindings.retain { e => e.key != k }
+    c.exposed_bindings.push(BindingEntry { key: move k, call: func })
+}
+
+/// Removes a registered binding callback.
+pub fn CdpConnection.remove_binding(mut c: CdpConnection, session_id: str, name: str) {
+    let k: str = "$session_id::$name"
+    c.exposed_bindings.retain { e => e.key != k }
+}
+
+/// Begins zero-DOM streaming capture of `HeapProfiler.addHeapSnapshotChunk` events.
+pub fn CdpConnection.start_heap_capture(mut c: CdpConnection) {
+    c.heap_chunks = Option.Some(std.bytes.Bytes.with_capacity(1_048_576u64))
+}
+
+/// Finishes streaming heap snapshot capture and returns all collected UTF-8 JSON bytes.
+pub fn CdpConnection.finish_heap_capture(mut c: CdpConnection) -> Vec<u8> {
+    match std.mem.replace(mut c.heap_chunks, Option.None) {
+        .Some(buf) => buf.into_vec(),
+        .None => [],
+    }
+}
+
+/// Queues a CDP command into the outgoing WebSocket buffer with ZERO syscalls.
+/// Call `flush()` once after queuing a burst of commands.
+pub fn CdpConnection.queue(
+    mut c: CdpConnection,
+    session_id: Option<str>,
+    method: str,
+    params_json: str = "{}",
+) -> u64
+    fails { Error }
+{
+    if c.closed {
+        fail Error.Closed { message: "CDP connection is closed" }
+    }
+    let id: u64 = c.next_id
+    c.next_id += 1u64
+    let payload: str = encode_cdp_request(id, session_id, method, params_json)
+    c.ws.queue_text(payload)?
+    id
+}
+
+/// Flushes all queued CDP commands in a single `send_from` syscall burst.
+pub fn CdpConnection.flush(mut c: CdpConnection, timeout_ms: u64 = 30_000u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+    c.ws.flush(deadline)?
+}
+
+/// Sends a CDP command whose empty `{}` result is ignored, validating only for protocol errors
+/// via zero-DOM `std.json.Cursor` (zero `std.json.Value.parse` allocation).
+pub fn CdpConnection.send_void(
+    mut c: CdpConnection,
+    session_id: Option<str>,
+    method: str,
+    params_json: str = "{}",
+    timeout_ms: u64 = 30_000u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let id: u64 = c.send_no_wait(session_id, method, params_json, timeout_ms)?
+    c.wait_for_id_void(id, method, timeout_ms)?
+}
+
+/// Waits for the response to `target_id`, checking for protocol errors via zero-DOM `Cursor`.
+pub fn CdpConnection.wait_for_id_void(
+    mut c: CdpConnection,
+    target_id: u64,
+    method: str,
+    timeout_ms: u64 = 30_000u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if c.closed {
+        fail Error.Closed { message: "CDP connection is closed" }
+    }
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+    loop {
+        let ev: Option<http.WsEvent> = c.ws.next_event(deadline)?
+        match move ev {
+            .None => {
+                c.closed = true
+                fail Error.Closed { message: "CDP WebSocket closed while waiting for $method" }
+            },
+            .Some(ws_ev) => {
+                match move ws_ev {
+                    .Message(msg) => {
+                        let text: str = decode_ws_msg(move msg)?
+                        let cur: std.json.Cursor = std.json.Cursor.new(text)
+                        let maybe_id: Option<u64> = cur.opt_u64("id") catch { std.json.Bad { .. } => Option.None }
+                        if maybe_id is .Some(resp_id) {
+                            if resp_id != target_id {
+                                continue
+                            }
+                            let maybe_err: Option<std.json.Cursor> = cur.opt_field("error") catch { std.json.Bad { .. } => Option.None }
+                            if maybe_err is .Some(err_cur) {
+                                let code: i64 = err_cur.i64_or("code", -1i64) catch { std.json.Bad { .. } => -1i64 }
+                                let emsg: str = err_cur.str_or("message", "unknown protocol error") catch { std.json.Bad { .. } => "unknown protocol error" }
+                                fail Error.Protocol { method: method.clone(), code, message: move emsg }
+                            }
+                            return ()
+                        }
+                        c.handle_incoming_event(text, deadline)
+                    },
+                    .Closed(_) => {
+                        c.closed = true
+                        fail Error.Closed { message: "CDP WebSocket closed while waiting for $method" }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+}
+
+/// Sends a CDP command and waits for its matching response, queueing any intervening events.
+pub fn CdpConnection.send(
+    mut c: CdpConnection,
+    session_id: Option<str>,
+    method: str,
+    params_json: str = "{}",
+    timeout_ms: u64 = 30_000u64,
+) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let id: u64 = c.send_no_wait(session_id, method, params_json, timeout_ms)?
+    c.wait_for_id(id, method, timeout_ms)?
+}
+
+/// Sends a CDP command and extracts a single string field from `result.<field_name>` via
+/// zero-DOM-allocation `std.json.Cursor` (ideal for multi-MB base64 PNG screenshots).
+pub fn CdpConnection.send_str_field(
+    mut c: CdpConnection,
+    session_id: Option<str>,
+    method: str,
+    params_json: str,
+    field_name: str,
+    timeout_ms: u64 = 30_000u64,
+) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let target_id: u64 = c.send_no_wait(session_id, method, params_json, timeout_ms)?
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+    loop {
+        let ev: Option<http.WsEvent> = c.ws.next_event(deadline)?
+        match move ev {
+            .None => {
+                c.closed = true
+                fail Error.Closed { message: "CDP WebSocket closed while waiting for $method" }
+            },
+            .Some(ws_ev) => {
+                match move ws_ev {
+                    .Message(msg) => {
+                        let text: str = decode_ws_msg(move msg)?
+                        let cur: std.json.Cursor = std.json.Cursor.new(text)
+                        let maybe_id: Option<u64> = cur.opt_u64("id") catch { std.json.Bad { .. } => Option.None }
+                        if maybe_id is .Some(resp_id) {
+                            if resp_id != target_id {
+                                continue
+                            }
+                            let maybe_err: Option<std.json.Cursor> = cur.opt_field("error") catch { std.json.Bad { .. } => Option.None }
+                            if maybe_err is .Some(err_cur) {
+                                let code: i64 = err_cur.i64_or("code", -1i64) catch { std.json.Bad { .. } => -1i64 }
+                                let emsg: str = err_cur.str_or("message", "unknown protocol error") catch { std.json.Bad { .. } => "unknown protocol error" }
+                                fail Error.Protocol { method: method.clone(), code, message: move emsg }
+                            }
+                            let maybe_res: Option<std.json.Cursor> = cur.opt_field("result") catch { std.json.Bad { .. } => Option.None }
+                            if maybe_res is .Some(res_cur) {
+                                return res_cur.str_or(field_name, "") catch {
+                                    e => fail Error.Json { message: e.format() },
+                                }
+                            }
+                            return ""
+                        }
+                        c.handle_incoming_event(text, deadline)
+                    },
+                    .Closed(_) => {
+                        c.closed = true
+                        fail Error.Closed { message: "CDP WebSocket closed while waiting for $method" }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+}
+
+/// Waits for the response matching `target_id` (from a prior `queue`/`send_no_wait`), using
+/// zero-allocation `std.json.Cursor` to skip replies to earlier pipelined commands.
+pub fn CdpConnection.wait_for_id(
+    mut c: CdpConnection,
+    target_id: u64,
+    method: str,
+    timeout_ms: u64 = 30_000u64,
+) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if c.closed {
+        fail Error.Closed { message: "CDP connection is closed" }
+    }
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+
+    loop {
+        let ev: Option<http.WsEvent> = c.ws.next_event(deadline)?
+        match move ev {
+            .None => {
+                c.closed = true
+                fail Error.Closed { message: "CDP WebSocket closed while waiting for $method" }
+            },
+            .Some(ws_ev) => {
+                match move ws_ev {
+                    .Message(msg) => {
+                        let text: str = decode_ws_msg(move msg)?
+                        let cur: std.json.Cursor = std.json.Cursor.new(text)
+                        let maybe_id: Option<u64> = cur.opt_u64("id") catch { std.json.Bad { .. } => Option.None }
+                        if maybe_id is .Some(resp_id) {
+                            if resp_id != target_id {
+                                // Fast zero-allocation skip for earlier pipelined replies!
+                                continue
+                            }
+                            let parsed: std.json.Value = std.json.Value.parse(text) catch {
+                                e => fail Error.Json { message: e.format() },
+                            }
+                            if parsed.get_view("error") is .Some(err_obj) {
+                                let code: i64 = val_i64(err_obj, "code", -1i64)
+                                let message: str = val_str(err_obj, "message", "unknown protocol error")
+                                fail Error.Protocol { method: method.clone(), code, message }
+                            }
+                            let result: std.json.Value = parsed.get("result") catch {
+                                std.NotFound {} => std.json.Value.Null,
+                            }
+                            return result
+                        }
+                        c.handle_incoming_event(text, deadline)
+                    },
+                    .Closed(_) => {
+                        c.closed = true
+                        fail Error.Closed { message: "CDP WebSocket closed while waiting for $method" }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+}
+
+/// Sends a CDP command and flushes immediately without waiting for its response.
+pub fn CdpConnection.send_no_wait(
+    mut c: CdpConnection,
+    session_id: Option<str>,
+    method: str,
+    params_json: str = "{}",
+    timeout_ms: u64 = 5_000u64,
+) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let id: u64 = c.queue(session_id, method, params_json)?
+    c.flush(timeout_ms)?
+    id
+}
+
+/// Polls for the response to a command previously sent via `send_no_wait`, queueing any
+/// intervening CDP events. Returns `.Some(result)` once `target_id` completes, or `.None`
+/// if `timeout_ms` elapsed without its reply.
+pub fn CdpConnection.poll_response(
+    mut c: CdpConnection,
+    target_id: u64,
+    method: str,
+    timeout_ms: u64,
+) -> Option<std.json.Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if c.closed {
+        fail Error.Closed { message: "CDP connection is closed" }
+    }
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+    loop {
+        let ev: Option<http.WsEvent> = c.ws.next_event(deadline) catch {
+            err => {
+                if err.is_timeout() {
+                    return Option.None
+                }
+                fail err
+            },
+        }
+        match move ev {
+            .None => {
+                c.closed = true
+                fail Error.Closed { message: "CDP WebSocket closed while waiting for $method" }
+            },
+            .Some(ws_ev) => {
+                match move ws_ev {
+                    .Message(msg) => {
+                        let text: str = decode_ws_msg(move msg) catch {
+                            Error.Json { .. } => continue,
+                            err => fail err,
+                        }
+                        let cur: std.json.Cursor = std.json.Cursor.new(text)
+                        let maybe_id: Option<u64> = cur.opt_u64("id") catch { std.json.Bad { .. } => Option.None }
+                        if maybe_id is .Some(resp_id) {
+                            if resp_id != target_id { continue }
+                            let parsed: std.json.Value = std.json.Value.parse(text) catch {
+                                e => fail Error.Json { message: e.format() },
+                            }
+                            if parsed.get_view("error") is .Some(err_obj) {
+                                let code: i64 = val_i64(err_obj, "code", -1i64)
+                                let message: str = val_str(err_obj, "message", "unknown protocol error")
+                                fail Error.Protocol { method: method.clone(), code, message }
+                            }
+                            let result: std.json.Value = parsed.get("result") catch {
+                                std.NotFound {} => std.json.Value.Null,
+                            }
+                            return Option.Some(move result)
+                        }
+                        c.handle_incoming_event(text, deadline)
+                        return Option.None
+                    },
+                    .Closed(_) => {
+                        c.closed = true
+                        fail Error.Closed { message: "CDP WebSocket closed while waiting for $method" }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+}
+
+/// Pumps incoming WebSocket messages until at least one arrives (or `timeout_ms` elapses),
+/// then drains all remaining already-buffered frames from the socket batch in zero syscalls.
+pub fn CdpConnection.pump(mut c: CdpConnection, timeout_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if c.closed {
+        fail Error.Closed { message: "CDP connection is closed" }
+    }
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+    let ev: Option<http.WsEvent> = c.ws.next_event(deadline) catch {
+        err => {
+            if err.is_timeout() {
+                return false
+            }
+            fail err
+        },
+    }
+    let got_any: bool = c.process_pumped_ws_event(move ev, deadline)?
+    if !got_any && c.closed {
+        return false
+    }
+    // Drain any additional WebSocket frames already decoded in the same recv buffer.
+    loop {
+        let more: Option<http.WsEvent> = c.ws.try_next_buffered()
+        if more is .None {
+            break
+        }
+        if c.process_pumped_ws_event(move more, deadline)? {
+            got_any = true
+        }
+    }
+    got_any
+}
+
+priv fn CdpConnection.process_pumped_ws_event(
+    mut c: CdpConnection,
+    move ev: Option<http.WsEvent>,
+    deadline: u64,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    match move ev {
+        .None => {
+            c.closed = true
+            false
+        },
+        .Some(ws_ev) => {
+            match move ws_ev {
+                .Message(msg) => {
+                    let text: str = decode_ws_msg(move msg) catch {
+                        Error.Json { .. } => return false,
+                        err => fail err,
+                    }
+                    let cur: std.json.Cursor = std.json.Cursor.new(text)
+                    let maybe_id: Option<u64> = cur.opt_u64("id") catch { std.json.Bad { .. } => Option.None }
+                    if maybe_id is .Some(_) {
+                        return false
+                    }
+                    c.handle_incoming_event(text, deadline)
+                    true
+                },
+                .Closed(_) => {
+                    c.closed = true
+                    false
+                },
+                _ => false,
+            }
+        },
+    }
+}
+
+priv fn CdpConnection.handle_incoming_event(mut c: CdpConnection, text: str, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let cur: std.json.Cursor = std.json.Cursor.new(text)
+    let maybe_method: Option<str> = cur.opt_str("method") catch { std.json.Bad { .. } => Option.None }
+    let .Some(ev_method_fast) = move maybe_method else { return () }
+    if is_ignored_cdp_event(ev_method_fast) {
+        return ()
+    }
+    if ev_method_fast == "Page.lifecycleEvent" {
+        let maybe_params: Option<std.json.Cursor> = cur.opt_field("params") catch { std.json.Bad { .. } => Option.None }
+        if maybe_params is .Some(pcur) {
+            let maybe_name: Option<str> = pcur.opt_str("name") catch { std.json.Bad { .. } => Option.None }
+            if maybe_name is .Some(lname) {
+                if lname != "DOMContentLoaded" && lname != "load" {
+                    return ()
+                }
+            }
+        }
+    } else if ev_method_fast == "Debugger.scriptParsed" {
+        let maybe_params: Option<std.json.Cursor> = cur.opt_field("params") catch { std.json.Bad { .. } => Option.None }
+        if maybe_params is .Some(pcur) {
+            let maybe_url: Option<str> = pcur.opt_str("url") catch { std.json.Bad { .. } => Option.None }
+            if maybe_url is .Some(surl) {
+                if surl.starts_with("pptr:") || surl.starts_with("bloodwire:") || surl.starts_with("__puppeteer_evaluation_script__") {
+                    return ()
+                }
+            }
+        }
+    } else if ev_method_fast == "HeapProfiler.addHeapSnapshotChunk" {
+        if c.heap_chunks is .Some(_) {
+            let maybe_params: Option<std.json.Cursor> = cur.opt_field("params") catch { std.json.Bad { .. } => Option.None }
+            if maybe_params is .Some(pcur) {
+                let maybe_chunk: Option<str> = pcur.opt_str("chunk") catch { std.json.Bad { .. } => Option.None }
+                if maybe_chunk is .Some(chunk) {
+                    if std.mem.replace(mut c.heap_chunks, Option.None) is .Some(buf) {
+                        buf.push_str(chunk)
+                        c.heap_chunks = Option.Some(move buf)
+                    }
+                }
+            }
+        }
+        return ()
+    }
+
+    let parsed: std.json.Value = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return (),
+    }
+    let ev_session: Option<str> = if parsed.get_view("sessionId") is .Some(sv) {
+        sv.as_str()
+    } else {
+        Option.None
+    }
+    let ev_params: std.json.Value = parsed.get("params") catch {
+        std.NotFound {} => std.json.Value.Null,
+    }
+    if ev_method_fast == "Fetch.requestPaused" {
+        if c.try_handle_fetch_paused(ev_session, ev_params, deadline) {
+            return ()
+        }
+        c.try_handle_intercept_policy(ev_session, ev_params, deadline)
+    } else if ev_method_fast == "Fetch.authRequired" {
+        c.try_handle_auth_required(ev_session, ev_params, deadline)
+        return ()
+    } else if ev_method_fast == "Runtime.bindingCalled" {
+        c.try_handle_binding_called(ev_session, ev_params, deadline)
+        return ()
+    } else if ev_method_fast == "Page.javascriptDialogOpening" {
+        c.try_handle_dialog_opening(ev_session, deadline)
+    } else if ev_method_fast == "Target.detachedFromTarget" {
+        let detached_sid: str = val_str(ev_params, "sessionId")
+        if !detached_sid.is_empty() {
+            c.pending_events.retain { ev =>
+                match ev.session_id {
+                    .Some(s) => s != detached_sid,
+                    .None => true,
+                }
+            }
+        }
+    }
+    c.pending_events.push(CdpEvent {
+        session_id: move ev_session,
+        method: move ev_method_fast,
+        params: move ev_params,
+        received_at_ns: std.sys.Clock.now(),
+    })
+}
+
+priv fn is_ignored_cdp_event(method: str) -> bool {
+    match method {
+        "Network.requestWillBeSentExtraInfo"
+        | "Network.responseReceivedExtraInfo"
+        | "Network.dataReceived"
+        | "Network.resourceChangedPriority"
+        | "Network.policyUpdated"
+        | "DOM.setChildNodes"
+        | "DOM.documentUpdated"
+        | "DOM.attributeModified"
+        | "DOM.attributeRemoved"
+        | "DOM.childNodeCountUpdated"
+        | "DOM.childNodeInserted"
+        | "DOM.childNodeRemoved"
+        | "DOM.pseudoElementAdded"
+        | "DOM.pseudoElementRemoved"
+        | "DOM.distributedNodesUpdated"
+        | "DOM.shadowRootPushed"
+        | "DOM.shadowRootPopped"
+        | "CSS.fontsUpdated"
+        | "CSS.mediaQueryResultChanged"
+        | "CSS.styleSheetChanged"
+        | "CSS.styleSheetRemoved"
+        | "Runtime.executionContextDestroyed"
+        | "Page.frameStartedNavigating"
+        | "Page.frameStartedLoading"
+        | "Page.frameStoppedLoading"
+        | "Page.frameResized"
+        | "Page.frameScheduledNavigation"
+        | "Page.frameClearedScheduledNavigation" => true,
+        _ => false,
+    }
+}
+
+/// Drains all queued CDP events in FIFO order.
+pub fn CdpConnection.drain_events(mut c: CdpConnection) -> Vec<CdpEvent> {
+    std.mem.replace(mut c.pending_events, [])
+}
+
+/// Drains queued CDP events belonging to `session_id` (and optionally root `Tracing.tracingComplete`),
+/// leaving events for other sessions/pages untouched in the queue.
+pub fn CdpConnection.drain_session_events(
+    mut c: CdpConnection,
+    session_id: str,
+    include_root_tracing: bool = false,
+) -> Vec<CdpEvent> {
+    if c.pending_events.is_empty() {
+        return []
+    }
+    let all: Vec<CdpEvent> = std.mem.replace(mut c.pending_events, [])
+    let mine: Vec<CdpEvent> = []
+    let rest: Vec<CdpEvent> = []
+    for ev in move all {
+        let matches: bool = match ev.session_id {
+            .Some(sid) => sid == session_id,
+            .None => include_root_tracing && ev.method == "Tracing.tracingComplete",
+        }
+        if matches {
+            mine.push(move ev)
+        } else {
+            rest.push(move ev)
+        }
+    }
+    c.pending_events = move rest
+    mine
+}
+
+/// Waits for all queued command IDs in `ids` to complete in a single read pass,
+/// returning a map of `id -> result` (missing entries on non-fatal per-command protocol errors
+/// when `ignore_errors` is true, or failing on the first error when false).
+pub fn CdpConnection.collect_responses(
+    mut c: CdpConnection,
+    ids: [u64],
+    ignore_errors: bool = false,
+    timeout_ms: u64 = 30_000u64,
+) -> Map<u64, std.json.Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if c.closed {
+        fail Error.Closed { message: "CDP connection is closed" }
+    }
+    let out: Map<u64, std.json.Value> = Map.new()
+    if ids.is_empty() {
+        return out
+    }
+    let remaining: u64 = ids.len()
+    let seen: Map<u64, bool> = Map.new()
+    for i in 0..ids.len() {
+        seen.insert(ids[i], false)
+    }
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+    while remaining > 0u64 {
+        let ev: Option<http.WsEvent> = c.ws.next_event(deadline)?
+        match move ev {
+            .None => {
+                c.closed = true
+                fail Error.Closed { message: "CDP WebSocket closed while collecting pipelined responses" }
+            },
+            .Some(ws_ev) => {
+                match move ws_ev {
+                    .Message(msg) => {
+                        let text: str = decode_ws_msg(move msg)?
+                        let cur: std.json.Cursor = std.json.Cursor.new(text)
+                        let maybe_id: Option<u64> = cur.opt_u64("id") catch { std.json.Bad { .. } => Option.None }
+                        if maybe_id is .Some(resp_id) {
+                            let is_wanted: bool = match seen.lookup(resp_id) {
+                                .Some(already) => !already,
+                                .None => false,
+                            }
+                            if !is_wanted {
+                                continue
+                            }
+                            seen.insert(resp_id, true)
+                            remaining -= 1u64
+                            let parsed: std.json.Value = std.json.Value.parse(text) catch {
+                                e => fail Error.Json { message: e.format() },
+                            }
+                            if parsed.get_view("error") is .Some(err_obj) {
+                                if !ignore_errors {
+                                    let code: i64 = val_i64(err_obj, "code", -1i64)
+                                    let message: str = val_str(err_obj, "message", "unknown protocol error")
+                                    fail Error.Protocol { method: "batch", code, message }
+                                }
+                                continue
+                            }
+                            let result: std.json.Value = parsed.get("result") catch {
+                                std.NotFound {} => std.json.Value.Null,
+                            }
+                            out.insert(resp_id, move result)
+                        } else {
+                            c.handle_incoming_event(text, deadline)
+                        }
+                    },
+                    .Closed(_) => {
+                        c.closed = true
+                        fail Error.Closed { message: "CDP WebSocket closed while collecting pipelined responses" }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Sends `IO.read` and appends the decoded bytes directly into `dst` via zero-DOM `Cursor.opt_str_raw`,
+/// eliminating intermediate multi-MB string allocations. Returns `true` when `eof` is reached.
+pub fn CdpConnection.send_io_read_into(
+    mut c: CdpConnection,
+    session_id: Option<str>,
+    params_json: str,
+    mut dst: std.bytes.Bytes,
+    timeout_ms: u64 = 30_000u64,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let target_id: u64 = c.send_no_wait(session_id, "IO.read", params_json, timeout_ms)?
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+    loop {
+        let ev: Option<http.WsEvent> = c.ws.next_event(deadline)?
+        match move ev {
+            .None => {
+                c.closed = true
+                fail Error.Closed { message: "CDP WebSocket closed while waiting for IO.read" }
+            },
+            .Some(ws_ev) => {
+                match move ws_ev {
+                    .Message(msg) => {
+                        let text: str = decode_ws_msg(move msg)?
+                        let cur: std.json.Cursor = std.json.Cursor.new(text)
+                        let maybe_id: Option<u64> = cur.opt_u64("id") catch { std.json.Bad { .. } => Option.None }
+                        if maybe_id is .Some(resp_id) {
+                            if resp_id != target_id {
+                                continue
+                            }
+                            let maybe_err: Option<std.json.Cursor> = cur.opt_field("error") catch { std.json.Bad { .. } => Option.None }
+                            if maybe_err is .Some(err_cur) {
+                                let code: i64 = err_cur.i64_or("code", -1i64) catch { std.json.Bad { .. } => -1i64 }
+                                let emsg: str = err_cur.str_or("message", "unknown protocol error") catch { std.json.Bad { .. } => "unknown protocol error" }
+                                fail Error.Protocol { method: "IO.read", code, message: move emsg }
+                            }
+                            let maybe_res: Option<std.json.Cursor> = cur.opt_field("result") catch { std.json.Bad { .. } => Option.None }
+                            if maybe_res is .Some(res_cur) {
+                                let b64: bool = res_cur.bool_or("base64Encoded", false) catch { std.json.Bad { .. } => false }
+                                let eof: bool = res_cur.bool_or("eof", false) catch { std.json.Bad { .. } => true }
+                                if b64 {
+                                    let data: str = res_cur.str_or("data", "") catch {
+                                        e => fail Error.Json { message: e.format() },
+                                    }
+                                    if !data.is_empty() {
+                                        let dec: Vec<u8> = std.enc.base64_decode_vec(data, std.enc.Base64.Standard) catch {
+                                            std.Malformed { .. } => fail Error.Json { message: "invalid base64 in IO.read" },
+                                        }
+                                        dst.push_bytes(dec.view_of())
+                                    }
+                                } else {
+                                    let raw_opt: Option<[u8]> = res_cur.opt_str_raw("data") catch {
+                                        e => fail Error.Json { message: e.format() },
+                                    }
+                                    if raw_opt is .Some(raw) {
+                                        unescape_json_bytes_into(raw, mut dst)?
+                                    }
+                                }
+                                return eof
+                            }
+                            return true
+                        }
+                        c.handle_incoming_event(text, deadline)
+                    },
+                    .Closed(_) => {
+                        c.closed = true
+                        fail Error.Closed { message: "CDP WebSocket closed while waiting for IO.read" }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+}
+
+/// Unescapes raw JSON string content (without outer quotes) directly into `dst`,
+/// bulk-copying unescaped spans between backslashes.
+priv fn unescape_json_bytes_into(raw: [u8], mut dst: std.bytes.Bytes) fails { Error } {
+    let n: u64 = raw.len()
+    dst.reserve(n)
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        if raw[i] != '\\' {
+            i += 1u64
+            continue
+        }
+        if i > run_start {
+            dst.push_bytes(raw[run_start..i])
+        }
+        i += 1u64
+        if i >= n {
+            fail Error.Json { message: "trailing backslash in JSON string" }
+        }
+        let esc: u8 = raw[i]
+        match esc {
+            '"' => dst.push_byte('"'),
+            '\\' => dst.push_byte('\\'),
+            '/' => dst.push_byte('/'),
+            'b' => dst.push_byte(8u8),
+            'f' => dst.push_byte(12u8),
+            'n' => dst.push_byte('\n'),
+            'r' => dst.push_byte('\r'),
+            't' => dst.push_byte('\t'),
+            'u' => {
+                if i + 4u64 >= n {
+                    fail Error.Json { message: "truncated \\u escape" }
+                }
+                let cp: u32 = parse_hex4(raw[i + 1u64], raw[i + 2u64], raw[i + 3u64], raw[i + 4u64])?
+                i += 4u64
+                if cp < 0x80u32 {
+                    dst.push_byte(cp.to_u8())
+                } else if cp < 0x800u32 {
+                    dst.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+                    dst.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                } else {
+                    dst.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+                    dst.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                    dst.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                }
+            },
+            _ => dst.push_byte(esc),
+        }
+        i += 1u64
+        run_start = i
+    }
+    if run_start < n {
+        dst.push_bytes(raw[run_start..n])
+    }
+}
+
+priv fn cdp_percent_decode(s: str) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = s.byte(i)
+        if ch == '%' && i + 2u64 < n {
+            if hex_nib_opt(s.byte(i + 1u64)) is .Some(h) && hex_nib_opt(s.byte(i + 2u64)) is .Some(l) {
+                out.push_byte(((h << 4u32) | l).to_u8())
+                i += 3u64
+                continue
+            }
+        }
+        out.push_byte(ch)
+        i += 1u64
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn hex_nib_opt(ch: u8) -> Option<u32> {
+    if ch >= '0' && ch <= '9' {
+        Option.Some((ch - '0').to_u32())
+    } else if ch >= 'a' && ch <= 'f' {
+        Option.Some((ch - 'a').to_u32() + 10u32)
+    } else if ch >= 'A' && ch <= 'F' {
+        Option.Some((ch - 'A').to_u32() + 10u32)
+    } else {
+        Option.None
+    }
+}
+
+priv fn parse_hex4(a: u8, b: u8, c: u8, d: u8) -> u32 fails { Error } {
+    (hex_nib(a)? << 12u32) | (hex_nib(b)? << 8u32) | (hex_nib(c)? << 4u32) | hex_nib(d)?
+}
+
+priv fn hex_nib(ch: u8) -> u32 fails { Error } {
+    if ch >= '0' && ch <= '9' {
+        (ch - '0').to_u32()
+    } else if ch >= 'a' && ch <= 'f' {
+        (ch - 'a').to_u32() + 10u32
+    } else if ch >= 'A' && ch <= 'F' {
+        (ch - 'A').to_u32() + 10u32
+    } else {
+        fail Error.Json { message: "invalid hex digit in \\u escape" }
+    }
+}
+
+/// Returns true if the connection has been closed.
+pub fn CdpConnection.is_closed(c: CdpConnection) -> bool {
+    c.closed
+}
+
+/// Gracefully closes the WebSocket connection.
+pub fn CdpConnection.close(move c: CdpConnection, timeout_ms: u64 = 2_000u64)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    c.ws.close(timeout_ms)
+}
+
+/// Immediately aborts the WebSocket connection.
+pub fn CdpConnection.abort(move c: CdpConnection)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    c.ws.abort()
+}
+
+priv fn CdpConnection.try_handle_fetch_paused(
+    mut c: CdpConnection,
+    session_id: Option<str>,
+    params: std.json.Value,
+    deadline: u64,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let sid: str = match session_id {
+        .Some(s) => s.clone(),
+        .None => return false,
+    }
+    let fetch_id: str = val_str(params, "requestId")
+    let url: str = if params.get_view("request") is .Some(req) { val_str(req, "url") } else { "" }
+
+    let (reply_method, reply_params): (str, str) = match c.fetch_routes.get_view(sid) {
+        .None => return false,
+        .Some(fr) => {
+            if url.starts_with("data:") || url.starts_with("blob:") {
+                ("Fetch.continueRequest", "{\"requestId\":${json_str(fetch_id)}}")
+            } else {
+                let req_origin: str = cdp_url_origin(url)
+                if req_origin != fr.origin {
+                    if fr.block_other_origins {
+                        ("Fetch.failRequest", "{\"requestId\":${json_str(fetch_id)},\"errorReason\":${json_str(fr.block_reason)}}")
+                    } else {
+                        ("Fetch.continueRequest", "{\"requestId\":${json_str(fetch_id)}}")
+                    }
+                } else {
+                    let req_path: str = cdp_url_pathname(url)
+                    let matched: Option<view StaticResponse> = match fr.routes.get_view(req_path) {
+                        .Some(resp) => Option.Some(resp),
+                        .None => {
+                            let decoded: str = cdp_percent_decode(req_path)
+                            if decoded != req_path {
+                                fr.routes.get_view(decoded)
+                            } else {
+                                Option.None
+                            }
+                        },
+                    }
+                    match matched {
+                        .Some(resp) => {
+                            let p: str = encode_fulfill_params(fetch_id, resp.status, resp.content_type, resp.body.view_of())
+                            ("Fetch.fulfillRequest", move p)
+                        },
+                        .None => {
+                            let p: str = encode_fulfill_params(fetch_id, fr.fallback_status, "", [])
+                            ("Fetch.fulfillRequest", move p)
+                        },
+                    }
+                }
+            }
+        },
+    }
+
+    let id: u64 = c.next_id
+    c.next_id += 1u64
+    let payload: str = encode_cdp_request(id, Option.Some(sid), reply_method, reply_params)
+    let send_deadline: u64 = std.num.max(deadline, deadline_from_ms(5_000u64))
+    let sent_ok: bool = try {
+        c.ws.send_text(payload, send_deadline)?
+        true
+    } catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => false,
+    }
+    sent_ok
+}
+
+priv fn CdpConnection.try_handle_dialog_opening(
+    mut c: CdpConnection,
+    session_id: Option<str>,
+    deadline: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let sid: str = match session_id {
+        .Some(s) => s.clone(),
+        .None => return (),
+    }
+    let reply_params: str = match c.dialog_policies.get_view(sid) {
+        .None => return (),
+        .Some(pol) => match pol {
+            .Dismiss => "{\"accept\":false}",
+            .Accept { prompt_text } => {
+                if prompt_text.is_empty() {
+                    "{\"accept\":true}"
+                } else {
+                    "{\"accept\":true,\"promptText\":${json_str(prompt_text)}}"
+                }
+            },
+        },
+    }
+    let id: u64 = c.next_id
+    c.next_id += 1u64
+    let payload: str = encode_cdp_request(id, Option.Some(move sid), "Page.handleJavaScriptDialog", reply_params)
+    let send_deadline: u64 = std.num.max(deadline, deadline_from_ms(5_000u64))
+    let _ = try {
+        c.ws.send_text(payload, send_deadline)?
+        true
+    } catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => false,
+    }
+}
+
+priv fn CdpConnection.try_handle_intercept_policy(
+    mut c: CdpConnection,
+    session_id: Option<str>,
+    params: std.json.Value,
+    deadline: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let sid: str = match session_id {
+        .Some(s) => s.clone(),
+        .None => return (),
+    }
+    let fetch_id: str = val_str(params, "requestId")
+    let rtype: str = val_str(params, "resourceType")
+    let url: str = if params.get_view("request") is .Some(req) { val_str(req, "url") } else { "" }
+    let orig_headers: Vec<(str, str)> = if params.get_view("request") is .Some(req) { val_headers(req, "headers") } else { [] }
+
+    let (reply_method, reply_params): (str, str) = match c.intercept_policies.get_view(sid) {
+        .None => {
+            // If Fetch was enabled for auth only, continue any paused request transparently.
+            if c.auth_credentials.contains(sid) {
+                ("Fetch.continueRequest", "{\"requestId\":${json_str(fetch_id)}}")
+            } else {
+                return ()
+            }
+        },
+        .Some(pol) => match pol {
+            .ContinueAll { extra_headers, remove_headers } => {
+                if extra_headers.is_empty() && remove_headers.is_empty() {
+                    ("Fetch.continueRequest", "{\"requestId\":${json_str(fetch_id)}}")
+                } else {
+                    let p: str = encode_continue_with_headers(fetch_id, orig_headers, extra_headers, remove_headers)
+                    ("Fetch.continueRequest", move p)
+                }
+            },
+            .AbortTypes { resource_types, reason } => {
+                let matched: bool = false
+                for t in resource_types {
+                    if t == rtype { matched = true }
+                }
+                if matched {
+                    ("Fetch.failRequest", "{\"requestId\":${json_str(fetch_id)},\"errorReason\":${json_str(reason)}}")
+                } else {
+                    ("Fetch.continueRequest", "{\"requestId\":${json_str(fetch_id)}}")
+                }
+            },
+            .RespondSuffix { url_suffix, status, content_type, body } => {
+                if url.ends_with(url_suffix) {
+                    let p: str = encode_fulfill_params(fetch_id, status, content_type, std.bytes.of_str(body).view_of())
+                    ("Fetch.fulfillRequest", move p)
+                } else {
+                    ("Fetch.continueRequest", "{\"requestId\":${json_str(fetch_id)}}")
+                }
+            },
+        },
+    }
+    let id: u64 = c.next_id
+    c.next_id += 1u64
+    let payload: str = encode_cdp_request(id, Option.Some(move sid), reply_method, reply_params)
+    let send_deadline: u64 = std.num.max(deadline, deadline_from_ms(5_000u64))
+    let _ = try {
+        c.ws.send_text(payload, send_deadline)?
+        true
+    } catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => false,
+    }
+}
+
+priv fn CdpConnection.try_handle_auth_required(
+    mut c: CdpConnection,
+    session_id: Option<str>,
+    params: std.json.Value,
+    deadline: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let sid: str = match session_id {
+        .Some(s) => s.clone(),
+        .None => return (),
+    }
+    let fetch_id: str = val_str(params, "requestId")
+    let reply_params: str = match c.auth_credentials.get_view(sid) {
+        .Some(creds) => "{\"requestId\":${json_str(fetch_id)},\"authChallengeResponse\":{\"response\":\"ProvideCredentials\",\"username\":${json_str(creds.username)},\"password\":${json_str(creds.password)}}}",
+        .None => "{\"requestId\":${json_str(fetch_id)},\"authChallengeResponse\":{\"response\":\"CancelAuth\"}}",
+    }
+    let id: u64 = c.next_id
+    c.next_id += 1u64
+    let payload: str = encode_cdp_request(id, Option.Some(move sid), "Fetch.continueWithAuth", reply_params)
+    let send_deadline: u64 = std.num.max(deadline, deadline_from_ms(5_000u64))
+    let _ = try {
+        c.ws.send_text(payload, send_deadline)?
+        true
+    } catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => false,
+    }
+}
+
+priv fn CdpConnection.try_handle_binding_called(
+    mut c: CdpConnection,
+    session_id: Option<str>,
+    params: std.json.Value,
+    deadline: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let sid: str = match session_id {
+        .Some(s) => s.clone(),
+        .None => return (),
+    }
+    let name: str = val_str(params, "name")
+    let key: str = "$sid::$name"
+    let found_idx: Option<u64> = Option.None
+    for i in 0..c.exposed_bindings.len() {
+        if c.exposed_bindings[i].key == key {
+            found_idx = Option.Some(i)
+            break
+        }
+    }
+    let .Some(bidx) = found_idx else { return () }
+    let func: fn(Vec<std.json.Value>) -> std.Result<std.json.Value, str> = c.exposed_bindings[bidx].call
+    let raw_payload: str = val_str(params, "payload")
+    let ctx_id: i64 = val_i64(params, "executionContextId", 0i64)
+    let parsed: std.json.Value = std.json.Value.parse(raw_payload) catch { std.json.Bad { .. } => return () }
+    let seq: i64 = val_i64(parsed, "seq", 0i64)
+    let args: Vec<std.json.Value> = []
+    if parsed.get_view("args") is .Some(alist) {
+        match alist {
+            .List { items } => {
+                for i in 0..items.len() {
+                    args.push(items[i].clone())
+                }
+            },
+            _ => (),
+        }
+    }
+    let call_res: std.Result<std.json.Value, str> = func(args)
+    let expr: str = match move call_res {
+        .Ok(val) => "window.__pptr_deliver(${json_str(name)}, $seq, true, ${val.encode()})\n//# sourceURL=pptr:evaluate\n",
+        .Err(msg) => "window.__pptr_deliver(${json_str(name)}, $seq, false, ${json_str(msg)})\n//# sourceURL=pptr:evaluate\n",
+    }
+    let eval_params: str = if ctx_id > 0i64 {
+        "{\"expression\":${json_str(expr)},\"contextId\":$ctx_id}"
+    } else {
+        "{\"expression\":${json_str(expr)}}"
+    }
+    let id: u64 = c.next_id
+    c.next_id += 1u64
+    let req: str = encode_cdp_request(id, Option.Some(move sid), "Runtime.evaluate", eval_params)
+    let send_deadline: u64 = std.num.max(deadline, deadline_from_ms(5_000u64))
+    let _ = try {
+        c.ws.send_text(req, send_deadline)?
+        true
+    } catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => false,
+    }
+}
+
+priv fn encode_continue_with_headers(
+    fetch_id: str,
+    orig_headers: Vec<(str, str)>,
+    extra_headers: [(str, str)],
+    remove_headers: [str],
+) -> str {
+    let merged: Vec<(str, str)> = []
+    for h in orig_headers {
+        let (k, v) = h
+        let kl: str = std.text.ascii_lower_str(k)
+        let drop: bool = false
+        for rm in remove_headers {
+            if std.text.ascii_lower_str(rm) == kl { drop = true }
+        }
+        for ex in extra_headers {
+            let (ek, _) = ex
+            if std.text.ascii_lower_str(ek) == kl { drop = true }
+        }
+        if !drop {
+            merged.push((k.clone(), v.clone()))
+        }
+    }
+    for ex in extra_headers {
+        let (ek, ev) = ex
+        merged.push((ek.clone(), ev.clone()))
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("{\"requestId\":")
+    buf.push_str(json_str(fetch_id))
+    buf.push_str(",\"headers\":[")
+    for i in 0..merged.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let (mk, mv) = merged[i]
+        buf.push_str("{\"name\":")
+        buf.push_str(json_str(mk))
+        buf.push_str(",\"value\":")
+        buf.push_str(json_str(mv))
+        buf.push_byte('}')
+    }
+    buf.push_str("]}")
+    buf.to_str() catch { std.Malformed { .. } => "{\"requestId\":${json_str(fetch_id)}}" }
+}
+
+priv fn decode_ws_msg(move msg: http.WsMessage) -> str fails { Error } {
+    match move msg {
+        .Text(t) => move t,
+        .Binary(b) => std.text.from_utf8(b) catch {
+            std.Malformed { at } => fail Error.Json { message: "non-UTF8 binary CDP frame at $at" },
+        },
+    }
+}
+
+priv fn encode_fulfill_params(fetch_id: str, status: i64, content_type: str, body_bytes: [u8]) -> str {
+    let b64: str = std.enc.base64_str(body_bytes, std.enc.Base64.Standard)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("{\"requestId\":")
+    buf.push_str(json_str(fetch_id))
+    buf.push_str(",\"responseCode\":")
+    buf.push_i64(status)
+    buf.push_str(",\"responseHeaders\":[")
+    if !content_type.is_empty() {
+        buf.push_str("{\"name\":\"content-type\",\"value\":")
+        buf.push_str(json_str(content_type))
+        buf.push_byte('}')
+    }
+    buf.push_str("],\"body\":")
+    buf.push_str(json_str(b64))
+    buf.push_byte('}')
+    buf.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn cdp_url_origin(raw: str) -> str {
+    let sep: u64 = raw.find("://") catch { std.NotFound {} => return "" }
+    let after: u64 = sep + 3u64
+    let rest: str = raw[after..raw.len()]
+    let slash: u64 = rest.find("/") catch { std.NotFound {} => rest.len() }
+    raw[0..(after + slash)].clone()
+}
+
+priv fn cdp_url_pathname(raw: str) -> str {
+    let sep: u64 = raw.find("://") catch { std.NotFound {} => return "/" }
+    let after: u64 = sep + 3u64
+    let rest: str = raw[after..raw.len()]
+    let slash: u64 = rest.find("/") catch { std.NotFound {} => return "/" }
+    let tail: str = rest[slash..rest.len()]
+    let q: u64 = tail.find("?") catch { std.NotFound {} => tail.len() }
+    let h: u64 = tail[0..q].find("#") catch { std.NotFound {} => q }
+    tail[0..h].clone()
+}
+
+priv fn encode_cdp_request(id: u64, session_id: Option<str>, method: str, params_json: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + params_json.len())
+    out.push_str("{\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":")
+    out.push_str(std.json.encode(method))
+    if session_id is .Some(sid) {
+        if !sid.is_empty() {
+            out.push_str(",\"sessionId\":")
+            out.push_str(std.json.encode(sid))
+        }
+    }
+    if !params_json.is_empty() && params_json != "{}" {
+        out.push_str(",\"params\":")
+        out.push_str(params_json)
+    }
+    out.push_byte('}')
+    out.to_str() catch {
+        std.Malformed { .. } => "{}",
+    }
+}

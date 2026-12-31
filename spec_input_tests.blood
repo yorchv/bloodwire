@@ -1,0 +1,171 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/{click,keyboard,mouse}.test.ts
+
+test "upstream click: fixed in quirks mode, SVG circle, removed window.Node, inline ::before" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            // Quirks mode fixed button
+            p.set_content(mut b, "<p>text</p><button style='position:fixed;bottom:10px;right:10px' onclick=\"globalThis.result='Clicked'\">Click</button>")?
+            assert (p.evaluate(mut b, "document.compatMode")?.as_str() ?? "") == "BackCompat"
+            p.click(mut b, "button")?
+            assert (p.evaluate(mut b, "globalThis.result")?.as_str() ?? "") == "Clicked"
+
+            // SVG circle
+            p.set_content(mut b, "<!doctype html><svg height='100' width='100'><circle onclick='window.__CLICKED=42' cx='50' cy='50' r='40' fill='red'/></svg>")?
+            p.click(mut b, "circle")?
+            assert (p.evaluate(mut b, "window.__CLICKED")?.as_i64() ?? 0i64) == 42i64
+
+            // Removed window.Node
+            let _ = p.goto(mut b, "$prefix/input/button.html")?
+            let _ = p.evaluate(mut b, "delete window.Node")?
+            p.click(mut b, "button")?
+            assert (p.evaluate(mut b, "globalThis.result")?.as_str() ?? "") == "Clicked"
+
+            // Span with ::before inline child
+            p.set_content(mut b, "<!doctype html><style>span::before{content:'q';}</style><span onclick='window.CLICKED=42'></span>")?
+            p.click(mut b, "span")?
+            assert (p.evaluate(mut b, "window.CLICKED")?.as_i64() ?? 0i64) == 42i64
+        }?
+    }
+}
+
+test "upstream click: triple click selects text and offscreenbuttons.html clicks all 11 buttons" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/input/textarea.html")?
+            p.focus(mut b, "textarea")?
+            let text: str = "This is the text that we are going to try to select."
+            p.keyboard_type(mut b, text)?
+            let _ = p.evaluate(mut b, "(() => { window.clicks = []; window.addEventListener('click', e => window.clicks.push(e.detail)); })()")?
+            p.click_with(mut b, "textarea", ClickOptions { count: 3i64 })?
+            let clicks_str: str = p.evaluate(mut b, "window.clicks.join(',')")?.as_str() ?? ""
+            assert clicks_str == "1,2,3"
+            let sel: str = p.evaluate(mut b, "(() => { const t = document.querySelector('textarea'); return t.value.substring(t.selectionStart, t.selectionEnd); })()")?.as_str() ?? ""
+            assert sel == text
+
+            // Offscreen buttons
+            let _ = p.goto(mut b, "$prefix/offscreenbuttons.html")?
+            p.clear_events()
+            for i in 0..11u64 {
+                let _ = p.evaluate(mut b, "window.scrollTo(0, 0)")?
+                p.click(mut b, "#btn$i")?
+            }
+            let _ = b.conn.pump(100u64)?
+            p.process_events(mut b)
+            let clicked_count: u64 = 0u64
+            for msg in p.console_messages {
+                if msg.text.contains("clicked") { clicked_count += 1u64 }
+            }
+            assert clicked_count == 11u64
+        }?
+    }
+}
+
+test "upstream click: click with disabled JavaScript (wrappedlink.html)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            p.set_javascript_enabled(mut b, false)?
+            let _ = p.goto(mut b, "$prefix/wrappedlink.html")?
+            p.click(mut b, "a")?
+            let _ = p.wait_for_navigation(mut b, WaitUntil.Load, 5_000u64)?
+            assert p.url() == "$prefix/wrappedlink.html#clicked"
+        }?
+    }
+}
+
+test "upstream keyboard: type, ArrowLeft + Shift selection + Backspace, Space, preventDefault, sendCharacter" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/input/textarea.html")?
+            p.type_into(mut b, "textarea", "Hello World!")?
+            assert (p.evaluate(mut b, "document.querySelector('textarea').value")?.as_str() ?? "") == "Hello World!"
+
+            for _ in 0..6u64 {
+                p.keyboard_press(mut b, "ArrowLeft")?
+            }
+            p.keyboard_type(mut b, "inserted ")?
+            assert (p.evaluate(mut b, "document.querySelector('textarea').value")?.as_str() ?? "") == "Hello inserted World!"
+
+            p.keyboard_down(mut b, "Shift")?
+            for _ in 0..9u64 {
+                p.keyboard_press(mut b, "ArrowLeft")?
+            }
+            p.keyboard_up(mut b, "Shift")?
+            p.keyboard_press(mut b, "Backspace")?
+            assert (p.evaluate(mut b, "document.querySelector('textarea').value")?.as_str() ?? "") == "Hello World!"
+
+            // ElementHandle.press Space + preventDefault
+            let _ = p.goto(mut b, "$prefix/input/textarea.html")?
+            let .Some(ta) = p.query_selector(mut b, "textarea")? else { fail Error.NotFound { message: "expected textarea" } }
+            ta.press(mut p, mut b, "Space")?
+            assert (p.evaluate(mut b, "document.querySelector('textarea').value")?.as_str() ?? "") == " "
+
+            let _ = p.evaluate(mut b, "window.addEventListener('keydown', e => e.preventDefault(), true)")?
+            ta.press(mut p, mut b, "b")?
+            assert (p.evaluate(mut b, "document.querySelector('textarea').value")?.as_str() ?? "") == " "
+
+            // sendCharacter (insert_text): fires input with 0 keydown events
+            let _ = p.goto(mut b, "$prefix/input/textarea.html")?
+            p.focus(mut b, "textarea")?
+            let _ = p.evaluate(mut b, "(() => { globalThis.ic = 0; globalThis.kd = 0; window.addEventListener('input', () => globalThis.ic++, true); window.addEventListener('keydown', () => globalThis.kd++, true); })()")?
+            p.keyboard_insert_text(mut b, "嗨")?
+            assert (p.evaluate(mut b, "document.querySelector('textarea').value")?.as_str() ?? "") == "嗨"
+            assert (p.evaluate(mut b, "globalThis.ic")?.as_i64() ?? -1i64) == 1i64
+            assert (p.evaluate(mut b, "globalThis.kd")?.as_i64() ?? -1i64) == 0i64
+        }?
+    }
+}
+
+test "upstream mouse: trusted click, resize textarea drag, hover, modifier keys, wheel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            // Click document
+            let _ = p.evaluate(mut b, "(() => { globalThis.ev = null; document.addEventListener('click', e => { globalThis.ev = { type: e.type, detail: e.detail, x: e.clientX, y: e.clientY, trusted: e.isTrusted, btn: e.button }; }); })()")?
+            p.mouse_click(mut b, 50.0, 60.0)?
+            let ev: std.json.Value = p.evaluate(mut b, "globalThis.ev")?
+            assert val_str(ev, "type") == "click"
+            assert val_i64(ev, "detail") == 1i64
+            assert val_i64(ev, "x") == 50i64 && val_i64(ev, "y") == 60i64
+            assert val_bool(ev, "trusted")
+
+            // Resize textarea via mouse move + down + move + up
+            let _ = p.goto(mut b, "$prefix/input/textarea.html")?
+            let .Some(ta) = p.query_selector(mut b, "textarea")? else { fail Error.NotFound { message: "expected textarea" } }
+            let .Some(box0) = ta.bounding_box(mut p, mut b) else { fail Error.NotFound { message: "expected textarea box" } }
+            p.mouse_move(mut b, box0.x + box0.width - 4.0, box0.y + box0.height - 4.0)?
+            p.mouse_down(mut b)?
+            p.mouse_move(mut b, box0.x + box0.width + 100.0, box0.y + box0.height + 100.0)?
+            p.mouse_up(mut b)?
+            let .Some(box1) = ta.bounding_box(mut p, mut b) else { fail Error.NotFound { message: "expected resized box" } }
+            assert (box1.width - (box0.width + 104.0)) > -2.0 && (box1.width - (box0.width + 104.0)) < 2.0
+            assert (box1.height - (box0.height + 104.0)) > -2.0 && (box1.height - (box0.height + 104.0)) < 2.0
+
+            // Hover scrollable buttons
+            let _ = p.goto(mut b, "$prefix/input/scrollable.html")?
+            p.hover(mut b, "#button-6")?
+            assert (p.evaluate(mut b, "document.querySelector('button:hover').id")?.as_str() ?? "") == "button-6"
+            p.hover(mut b, "#button-91")?
+            assert (p.evaluate(mut b, "document.querySelector('button:hover').id")?.as_str() ?? "") == "button-91"
+
+            // Modifier keys on click
+            let _ = p.evaluate(mut b, "document.querySelector('#button-3').addEventListener('mousedown', e => { globalThis.lastEv = { shift: e.shiftKey, ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey }; }, true)")?
+            p.keyboard_down(mut b, "Shift")?
+            p.click(mut b, "#button-3")?
+            assert val_bool(p.evaluate(mut b, "globalThis.lastEv")?, "shift")
+            p.keyboard_up(mut b, "Shift")?
+            p.click(mut b, "#button-3")?
+            assert !val_bool(p.evaluate(mut b, "globalThis.lastEv")?, "shift")
+
+            // Mouse wheel
+            let _ = p.goto(mut b, "$prefix/input/wheel.html")?
+            let .Some(wdiv) = p.query_selector(mut b, "div")? else { fail Error.NotFound { message: "expected wheel div" } }
+            let .Some(wb0) = wdiv.bounding_box(mut p, mut b) else { fail Error.NotFound { message: "expected wheel box" } }
+            assert wb0.width == 115.0 && wb0.height == 115.0
+            p.mouse_move(mut b, wb0.x + wb0.width / 2.0, wb0.y + wb0.height / 2.0)?
+            p.mouse_wheel(mut b, 0.0, -100.0)?
+            let .Some(wb1) = wdiv.bounding_box(mut p, mut b) else { fail Error.NotFound { message: "expected scaled wheel box" } }
+            assert wb1.width == 230.0 && wb1.height == 230.0
+        }?
+    }
+}

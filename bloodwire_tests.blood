@@ -1,0 +1,147 @@
+namespace bloodwire
+
+test "parse_ws_url extracts DevTools endpoint" {
+    let sample: str = "some warning\nDevTools listening on ws://127.0.0.1:54321/devtools/browser/abc-123\nmore"
+    assert parse_ws_url(sample) == Option.Some("ws://127.0.0.1:54321/devtools/browser/abc-123")
+    assert parse_ws_url("no url yet") == Option.None
+    assert parse_ws_url("DevTools listening on ws://127.0.0.1:1234") == Option.None
+}
+
+test "error predicates" {
+    let p: Error = Error.Protocol { method: "DOM.getDocument", code: -32000i64, message: "Could not find node" }
+    assert p.is_protocol()
+    assert p.is_stale()
+    assert !p.is_timeout()
+
+    let t: Error = Error.Timeout { what: "goto" }
+    assert t.is_timeout()
+    assert !t.is_stale()
+
+    let stale_eval: Error = Error.Evaluation { message: "Execution context was destroyed." }
+    assert stale_eval.is_stale()
+}
+
+test "live chrome: launch, navigate, evaluate, interact, screenshot, console, close" {
+    provide { std.sys.Host } {
+        let browser: Browser = launch(LaunchOptions { timeout_ms: 20_000u64 }) catch {
+            e => {
+                dbg(e.message())
+                fail e
+            },
+        }
+        let outcome: std.Result<(), Error> = try {
+            let ver: std.json.Value = browser.version_info()?
+            let product: str = val_str(ver, "product")
+            assert !product.is_empty()
+
+            let ctx: str = browser.create_context()?
+            let page: Page = browser.new_page(Option.Some(ctx.clone()))?
+            page.set_viewport(mut browser, 800i64, 600i64)?
+
+            let _ = page.evaluate_on_new_document(mut browser, "window.__injected = 42;")?
+
+            let html: str = "data:text/html,<title>Blood Puppeteer</title><input id='name'><button id='go' onclick=\"document.getElementById('out').textContent='Hi ' + document.getElementById('name').value; console.log('clicked');\">Go</button><div id='out'></div>"
+            let _ = page.goto(mut browser, html, WaitUntil.Load, 15_000u64)?
+            assert page.title(mut browser)? == "Blood Puppeteer"
+
+            let injected: std.json.Value = page.evaluate(mut browser, "window.__injected")?
+            assert (injected.as_i64() ?? 0i64) == 42i64
+
+            page.click(mut browser, "#name")?
+            page.keyboard_type(mut browser, "Blood")?
+            page.click(mut browser, "#go")?
+
+            let out_text: std.json.Value = page.wait_for_function(
+                mut browser,
+                "document.getElementById('out').textContent === 'Hi Blood'",
+                5_000u64,
+                50u64,
+            )?
+            assert (out_text.as_bool() ?? false)
+
+            // Screenshot returns valid PNG base64 (PNG magic starts with iVBOR)
+            let png_b64: str = page.screenshot(mut browser)?
+            assert png_b64.starts_with("iVBOR")
+
+            // Console message was captured
+            page.process_events(mut browser)
+            let saw_clicked: bool = false
+            for msg in page.console_messages {
+                if msg.text.contains("clicked") {
+                    saw_clicked = true
+                }
+            }
+            assert saw_clicked
+
+            // set_content + uncaught pageerror capture
+            page.clear_events()
+            page.set_content(mut browser, "<h1>Direct HTML</h1><script>setTimeout(() => { throw new Error('boom'); }, 10);</script>")?
+            assert page.content(mut browser)?.contains("Direct HTML")
+            let _ = browser.conn.pump(200u64)?
+            page.process_events(mut browser)
+            let saw_boom: bool = false
+            for err in page.page_errors {
+                if err.text.contains("boom") {
+                    saw_boom = true
+                }
+            }
+            assert saw_boom
+
+            // Cookies round-trip on a synthetic origin
+            let ck: Cookie = Cookie {
+                name: "session",
+                value: "abc123",
+                domain: "example.invalid",
+                path: "/",
+            }
+            browser.set_cookies(Option.Some(ctx.clone()), [move ck])?
+            let got: Vec<Cookie> = browser.cookies(Option.Some(ctx.clone()))?
+            let saw_cookie: bool = false
+            for c in got {
+                if c.name == "session" && c.value == "abc123" {
+                    saw_cookie = true
+                }
+            }
+            assert saw_cookie
+
+            browser.dispose_context(ctx)?
+            std.Result<(), Error>.Ok(())
+        } catch {
+            e => std.Result<(), Error>.Err(e),
+        }
+        browser.close()
+        if outcome is .Err(e) {
+            dbg(e.message())
+            fail e
+        }
+    }
+}
+
+test "live chrome: parallel multi-WS clients on one Browser via PoolTasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let browser: Browser = launch(LaunchOptions { timeout_ms: 20_000u64 })?
+        let ws: str = browser.ws_url()
+        let titles: Vec<str> = std.tasks.for_n_bounded(3u64, 3u64) { i =>
+            let client: Browser = Browser.connect(ws, 10_000u64) catch {
+                e => return "connect-err:${e.message()}",
+            }
+            let res: str = try {
+                let cid: str = client.create_context()?
+                let page: Page = client.new_page(Option.Some(cid.clone()))?
+                let _ = page.goto(mut client, "data:text/html,<title>Tab-$i</title>", WaitUntil.Load, 10_000u64)?
+                let t: str = page.title(mut client)?
+                client.dispose_context(cid)?
+                t
+            } catch {
+                e => "page-err:${e.message()}",
+            }
+            client.close()
+            res
+        }
+        browser.close()
+        assert titles.len() == 3u64
+        assert titles[0] == "Tab-0"
+        assert titles[1] == "Tab-1"
+        assert titles[2] == "Tab-2"
+    }
+}

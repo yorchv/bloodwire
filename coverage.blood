@@ -1,0 +1,308 @@
+namespace bloodwire
+
+@derive(Copy)
+priv struct RawCovRange {
+    start_offset: u64,
+    end_offset: u64,
+    count: i64,
+}
+
+@derive(Copy)
+priv struct SweepPoint {
+    offset: u64,
+    /// `0` = end of range, `1` = start of range (so ends process before starts at same offset).
+    kind: u64,
+    /// Tie-breaker: for starts, larger `end_offset` first (outer before inner);
+    /// for ends, smaller length / larger `start_offset` first (inner pops before outer).
+    sort_secondary: u64,
+    range_idx: u64,
+}
+
+/// Starts precise JavaScript coverage collection (`page.coverage.startJSCoverage`).
+pub fn Page.start_js_coverage(
+    mut p: Page,
+    mut b: Browser,
+    opts: JsCoverageOptions = JsCoverageOptions {},
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if p.js_cov_enabled {
+        fail Error.Protocol { method: "Profiler.startPreciseCoverage", code: -1i64, message: "JSCoverage is already enabled" }
+    }
+    p.js_cov_enabled = true
+    p.js_cov_reset_on_nav = opts.reset_on_navigation
+    p.js_cov_report_anonymous = opts.report_anonymous_scripts
+    p.js_cov_scripts = []
+
+    let detailed: str = if opts.use_block_coverage { "true" } else { "false" }
+    let sid: Option<str> = Option.Some(p.session_id.clone())
+    let _ = b.conn.queue(sid, "Profiler.enable")?
+    let _ = b.conn.queue(sid, "Profiler.startPreciseCoverage", "{\"callCount\":false,\"detailed\":$detailed}")?
+    let _ = b.conn.queue(sid, "Debugger.enable")?
+    let id_skip: u64 = b.conn.queue(sid, "Debugger.setSkipAllPauses", "{\"skip\":true}")?
+    b.conn.flush()?
+    b.conn.wait_for_id_void(id_skip, "Debugger.setSkipAllPauses")?
+    p.process_events(mut b)
+}
+
+/// Stops JavaScript coverage collection and returns disjoint covered ranges per script.
+pub fn Page.stop_js_coverage(mut p: Page, mut b: Browser) -> Vec<CoverageEntry>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if !p.js_cov_enabled {
+        fail Error.Protocol { method: "Profiler.stopPreciseCoverage", code: -1i64, message: "JSCoverage is not enabled" }
+    }
+    p.process_events(mut b)
+
+    // Snapshot scriptId -> url map from parsed scripts, then pipeline takePreciseCoverage +
+    // all Debugger.getScriptSource + stop/disable commands in ONE syscall burst + ONE RTT!
+    let script_urls: Map<str, str> = Map.new()
+    let sid_opt: Option<str> = Option.Some(p.session_id.clone())
+    let id_prof: u64 = b.conn.queue(sid_opt, "Profiler.takePreciseCoverage")?
+    let wait_ids: Vec<u64> = [id_prof]
+    let src_req_ids: Map<str, u64> = Map.new()
+    for i in 0..p.js_cov_scripts.len() {
+        let (sc_id, url) = p.js_cov_scripts[i]
+        if !script_urls.contains(sc_id) {
+            script_urls.insert(sc_id.clone(), url.clone())
+            let rid: u64 = b.conn.queue(sid_opt, "Debugger.getScriptSource", "{\"scriptId\":${json_str(sc_id)}}")?
+            src_req_ids.insert(sc_id.clone(), rid)
+            wait_ids.push(rid)
+        }
+    }
+    let _ = b.conn.queue(sid_opt, "Profiler.stopPreciseCoverage")?
+    let _ = b.conn.queue(sid_opt, "Profiler.disable")?
+    let _ = b.conn.queue(sid_opt, "Debugger.disable")?
+    b.conn.flush()?
+
+    let replies: Map<u64, std.json.Value> = b.conn.collect_responses(wait_ids.view_of(), true)?
+    p.js_cov_enabled = false
+    p.js_cov_scripts = []
+    p.process_events(mut b)
+
+    let entries: Vec<CoverageEntry> = []
+    let .Some(profile_res) = replies.get_view(id_prof) else {
+        return entries
+    }
+    if profile_res.get_view("result") is .Some(list_val) {
+        match list_val {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item: view std.json.Value = items[i]
+                    let script_id: str = val_str(item, "scriptId")
+                    let .Some(url) = script_urls.get_view(script_id) else {
+                        continue
+                    }
+                    let .Some(src_rid) = src_req_ids.lookup(script_id) else {
+                        continue
+                    }
+                    let .Some(sv) = replies.get_view(src_rid) else {
+                        continue
+                    }
+                    let text: str = val_str(sv, "scriptSource")
+                    let raw_ranges: Vec<RawCovRange> = []
+                    if item.get_view("functions") is .Some(funcs_val) {
+                        match funcs_val {
+                            .List { items: fn_items } => {
+                                for fi in 0..fn_items.len() {
+                                    if fn_items[fi].get_view("ranges") is .Some(rlist) {
+                                        match rlist {
+                                            .List { items: ritems } => {
+                                                for ri in 0..ritems.len() {
+                                                    let rv: view std.json.Value = ritems[ri]
+                                                    let st: u64 = val_u64(rv, "startOffset", 0u64)
+                                                    let en: u64 = val_u64(rv, "endOffset", 0u64)
+                                                    let cnt: i64 = val_i64(rv, "count", 0i64)
+                                                    if en > st {
+                                                        raw_ranges.push(RawCovRange {
+                                                            start_offset: st,
+                                                            end_offset: en,
+                                                            count: cnt,
+                                                        })
+                                                    }
+                                                }
+                                            },
+                                            _ => (),
+                                        }
+                                    }
+                                }
+                            },
+                            _ => (),
+                        }
+                    }
+                    let disjoint: Vec<CoverageRange> = convert_to_disjoint_ranges(raw_ranges)
+                    entries.push(CoverageEntry {
+                        url: url.to_owned(),
+                        text: move text,
+                        ranges: move disjoint,
+                    })
+                }
+            },
+            _ => (),
+        }
+    }
+    entries
+}
+
+/// Starts CSS rule usage coverage collection (`page.coverage.startCSSCoverage`).
+pub fn Page.start_css_coverage(
+    mut p: Page,
+    mut b: Browser,
+    opts: CssCoverageOptions = CssCoverageOptions {},
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if p.css_cov_enabled {
+        fail Error.Protocol { method: "CSS.startRuleUsageTracking", code: -1i64, message: "CSSCoverage is already enabled" }
+    }
+    p.css_cov_enabled = true
+    p.css_cov_reset_on_nav = opts.reset_on_navigation
+    p.css_cov_sheets = []
+
+    let sid: Option<str> = Option.Some(p.session_id.clone())
+    let _ = b.conn.queue(sid, "DOM.enable")?
+    let _ = b.conn.queue(sid, "CSS.enable")?
+    let id_track: u64 = b.conn.queue(sid, "CSS.startRuleUsageTracking")?
+    b.conn.flush()?
+    b.conn.wait_for_id_void(id_track, "CSS.startRuleUsageTracking")?
+    p.process_events(mut b)
+}
+
+/// Stops CSS coverage collection and returns disjoint covered ranges per stylesheet.
+pub fn Page.stop_css_coverage(mut p: Page, mut b: Browser) -> Vec<CoverageEntry>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if !p.css_cov_enabled {
+        fail Error.Protocol { method: "CSS.stopRuleUsageTracking", code: -1i64, message: "CSSCoverage is not enabled" }
+    }
+    p.process_events(mut b)
+    // CSS.stopRuleUsageTracking flushes pending CSS.styleSheetAdded events in Blink.
+    let tracking_res: std.json.Value = p.send(mut b, "CSS.stopRuleUsageTracking")?
+    p.process_events(mut b)
+
+    let used_rules: Vec<(str, RawCovRange)> = []
+    if tracking_res.get_view("ruleUsage") is .Some(list_val) {
+        match list_val {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let ru: view std.json.Value = items[i]
+                    if !val_bool(ru, "used", false) {
+                        continue
+                    }
+                    let sheet_id: str = val_str(ru, "styleSheetId")
+                    let st: u64 = val_u64(ru, "startOffset", 0u64)
+                    let en: u64 = val_u64(ru, "endOffset", 0u64)
+                    if sheet_id.is_empty() || en <= st {
+                        continue
+                    }
+                    used_rules.push((move sheet_id, RawCovRange { start_offset: st, end_offset: en, count: 1i64 }))
+                }
+            },
+            _ => (),
+        }
+    }
+
+    // Pipeline all CSS.getStyleSheetText + CSS.disable + DOM.disable in ONE burst + ONE RTT!
+    let sid_opt: Option<str> = Option.Some(p.session_id.clone())
+    let wait_ids: Vec<u64> = []
+    let sheet_reqs: Vec<(str, str, u64)> = []
+    for i in 0..p.css_cov_sheets.len() {
+        let (sheet_id, url) = p.css_cov_sheets[i]
+        let rid: u64 = b.conn.queue(sid_opt, "CSS.getStyleSheetText", "{\"styleSheetId\":${json_str(sheet_id)}}")?
+        sheet_reqs.push((sheet_id.clone(), url.clone(), rid))
+        wait_ids.push(rid)
+    }
+    let _ = b.conn.queue(sid_opt, "CSS.disable")?
+    let _ = b.conn.queue(sid_opt, "DOM.disable")?
+    b.conn.flush()?
+
+    let replies: Map<u64, std.json.Value> = b.conn.collect_responses(wait_ids.view_of(), true)?
+    p.css_cov_enabled = false
+    p.css_cov_sheets = []
+    p.process_events(mut b)
+
+    let entries: Vec<CoverageEntry> = []
+    for i in 0..sheet_reqs.len() {
+        let (sheet_id, url, rid) = sheet_reqs[i]
+        let .Some(tv) = replies.get_view(rid) else {
+            continue
+        }
+        let text: str = val_str(tv, "text")
+        let sheet_raw: Vec<RawCovRange> = []
+        for ui in 0..used_rules.len() {
+            let (usid, rng) = used_rules[ui]
+            if usid == sheet_id {
+                sheet_raw.push(rng)
+            }
+        }
+        let ranges: Vec<CoverageRange> = convert_to_disjoint_ranges(sheet_raw)
+        entries.push(CoverageEntry {
+            url: url.clone(),
+            text: move text,
+            ranges: move ranges,
+        })
+    }
+    entries
+}
+
+/// Converts nested V8/CSS coverage ranges into sorted, disjoint covered intervals.
+priv fn convert_to_disjoint_ranges(nested: [RawCovRange]) -> Vec<CoverageRange> {
+    if nested.is_empty() {
+        return []
+    }
+    let points: Vec<SweepPoint> = []
+    let max_u64: u64 = 18_446_744_073_709_551_615u64
+    for i in 0..nested.len() {
+        let r: RawCovRange = nested[i]
+        if r.end_offset <= r.start_offset {
+            continue
+        }
+        // Start point (kind = 1): larger end_offset sorts first (outer range pushed before inner).
+        points.push(SweepPoint {
+            offset: r.start_offset,
+            kind: 1u64,
+            sort_secondary: max_u64 - r.end_offset,
+            range_idx: i,
+        })
+        // End point (kind = 0): processes before starts at same offset; larger start_offset pops first (inner before outer).
+        points.push(SweepPoint {
+            offset: r.end_offset,
+            kind: 0u64,
+            sort_secondary: max_u64 - r.start_offset,
+            range_idx: i,
+        })
+    }
+
+    std.sort.sort_by_key(mut points) { pt => (pt.offset, pt.kind, pt.sort_secondary) }
+
+    let stack: Vec<u64> = []
+    let out: Vec<CoverageRange> = []
+    let last_offset: u64 = 0u64
+
+    for i in 0..points.len() {
+        let pt: SweepPoint = points[i]
+        if !stack.is_empty() && pt.offset > last_offset {
+            let top_idx: u64 = stack[stack.len() - 1u64]
+            if nested[top_idx].count > 0i64 {
+                if !out.is_empty() && out[out.len() - 1u64].end == last_offset {
+                    let prev_start: u64 = out[out.len() - 1u64].start
+                    let last_i: u64 = out.len() - 1u64
+                    out[last_i] = CoverageRange { start: prev_start, end: pt.offset }
+                } else {
+                    out.push(CoverageRange { start: last_offset, end: pt.offset })
+                }
+            }
+        }
+        last_offset = pt.offset
+        if pt.kind == 1u64 {
+            stack.push(pt.range_idx)
+        } else if !stack.is_empty() {
+            let _ = stack.pop() ?? 0u64
+        }
+    }
+    out
+}

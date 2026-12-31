@@ -1,0 +1,93 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/{page,network,cdp/queryObjects}.test.ts
+
+priv fn wave5_woof(_args: Vec<std.json.Value>) -> std.Result<std.json.Value, str> {
+    std.Result.Ok(std.json.Value.parse("\"woof-ok\"") catch { std.json.Bad { .. } => std.json.Value.Null })
+}
+
+test "upstream page ext: evaluateOnNewDocument + remove + exposeFunction, metrics, queryObjects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            // evaluateOnNewDocument + exposeFunction + removeScriptToEvaluateOnNewDocument
+            p.expose_function(mut b, "woof", wave5_woof)?
+            let id1: str = p.evaluate_on_new_document(mut b, "window.__injected = 42; window.__woofPromise = window.woof();")?
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            assert (p.evaluate(mut b, "window.__injected")?.as_i64() ?? 0i64) == 42i64
+            assert (p.evaluate(mut b, "window.__woofPromise")?.as_str() ?? "") == "woof-ok"
+
+            p.remove_script_to_evaluate_on_new_document(mut b, id1)?
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            assert (p.evaluate(mut b, "typeof window.__injected")?.as_str() ?? "") == "undefined"
+            p.remove_exposed_function(mut b, "woof")?
+
+            // Page.metrics returns all 15 standard Puppeteer metrics >= 0
+            let m: Map<str, f64> = p.metrics(mut b)?
+            let expected: Vec<str> = [
+                "Timestamp", "Documents", "Frames", "JSEventListeners", "Nodes",
+                "LayoutCount", "RecalcStyleCount", "LayoutDuration", "RecalcStyleDuration",
+                "ScriptDuration", "TaskDuration", "JSHeapUsedSize", "JSHeapTotalSize",
+                "DomContentLoaded", "NavigationStart",
+            ]
+            for k in expected {
+                let .Some(val) = m.lookup(k) else {
+                    fail Error.NotFound { message: "missing metric $k" }
+                }
+                assert val >= 0.0
+            }
+
+            // Page.queryObjects finds instances of a custom class and rejects primitives
+            let _ = p.evaluate(mut b, "window.CustomWave5 = class {}; window.inst5 = new window.CustomWave5();")?
+            let proto: RemoteObject = p.evaluate_handle(mut b, "window.CustomWave5.prototype")?
+            let objs: RemoteObject = p.query_objects(mut b, proto)?
+            let count_res: std.json.Value = p.send(
+                mut b,
+                "Runtime.callFunctionOn",
+                "{\"objectId\":${json_str(objs.object_id)},\"functionDeclaration\":\"function(){ return this.length; }\",\"returnByValue\":true}",
+            )?
+            let count: i64 = if count_res.get_view("result") is .Some(rv) { val_i64(rv, "value", 0i64) } else { 0i64 }
+            assert count == 1i64
+            objs.dispose(mut p, mut b)?
+            proto.dispose(mut p, mut b)?
+
+            let prim: RemoteObject = p.evaluate_handle(mut b, "42")?
+            let prim_failed: bool = try {
+                let _ = p.query_objects(mut b, prim)?
+                false
+            } catch {
+                Error.Evaluation { .. } | Error.Protocol { .. } => true,
+                err => fail err,
+            }
+            assert prim_failed
+        }?
+    }
+}
+
+test "upstream network ext: setExtraHTTPHeaders, waitForRequest, waitForResponse, waitForFrame" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let routes: Map<str, SpecRoute> = Map.new()
+        routes.insert("/echo-hdrs", SpecRoute.EchoHeaders)
+        with_spec_page(move routes) { prefix, mut b, mut p =>
+            // setExtraHTTPHeaders sent on every request
+            p.set_extra_http_headers(mut b, [("x-blood-custom", "wave5-ok")])?
+            let _ = p.goto(mut b, "$prefix/echo-hdrs")?
+            let body: str = p.evaluate(mut b, "document.body.innerText")?.as_str() ?? ""
+            assert body.contains("x-blood-custom: wave5-ok")
+            p.set_extra_http_headers(mut b, [])?
+
+            // waitForRequest & waitForResponse on async fetch
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            p.clear_events()
+            let _ = p.evaluate(mut b, "(() => { setTimeout(() => fetch('/digits/2.png'), 30); return true; })()")?
+            let req: HttpRequest = p.wait_for_request(mut b, "/digits/2.png", 5_000u64)?
+            assert req.url.ends_with("/digits/2.png")
+            let resp: HttpResponse = p.wait_for_response(mut b, "/digits/2.png", 5_000u64)?
+            assert resp.url.ends_with("/digits/2.png") && resp.status == 200i64
+
+            // waitForFrame on dynamically attached iframe
+            let _ = p.evaluate(mut b, "(() => { setTimeout(() => { const f = document.createElement('iframe'); f.src = '/grid.html'; document.body.appendChild(f); }, 30); return true; })()")?
+            let fr: Frame = p.wait_for_frame(mut b, "/grid.html", 5_000u64)?
+            assert fr.url.ends_with("/grid.html")
+        }?
+    }
+}

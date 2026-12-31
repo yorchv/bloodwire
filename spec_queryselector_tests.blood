@@ -1,0 +1,76 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/queryselector.test.ts
+
+test "upstream queryselector: Page.$eval works, accepts args, and fails with exact message when missing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            p.set_content(mut b, "<section id='testAttribute'>hello</section>")?
+            let id: str = p.eval_selector(mut b, "section", "e => e.id")?.as_str() ?? ""
+            assert id == "testAttribute"
+
+            let txt: str = p.eval_selector(mut b, "section", "(e, suffix) => e.textContent + suffix", ["\" world!\""])?.as_str() ?? ""
+            assert txt == "hello world!"
+
+            let miss: std.Result<std.json.Value, Error> = try {
+                std.Result.Ok(p.eval_selector(mut b, "article", "e => e.id")?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            let .Err(err) = miss else { fail Error.NotFound { message: "expected missing selector error" } }
+            assert err.message().contains("failed to find element matching selector \"article\"")
+        }?
+    }
+}
+
+test "upstream queryselector: Page.$$eval works, accepts extra args, and handles 1001 elements" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            p.set_content(mut b, "<div>hello</div><div>beautiful</div><div>world!</div>")?
+            let cnt: i64 = p.eval_selector_all(mut b, "div", "divs => divs.length")?.as_i64() ?? 0i64
+            assert cnt == 3i64
+
+            let plus: i64 = p.eval_selector_all(mut b, "div", "(divs, a, b) => divs.length + a + b", ["2", "3"])?.as_i64() ?? 0i64
+            assert plus == 8i64
+
+            let _ = p.evaluate(mut b, "(() => { for (let i = 0; i <= 1000; i++) { const s = document.createElement('section'); s.textContent = String(i); document.body.appendChild(s); } })()")?
+            let sum: i64 = p.eval_selector_all(mut b, "section", "ss => ss.reduce((acc, s) => acc + Number(s.textContent), 0)")?.as_i64() ?? 0i64
+            assert sum == 500_500i64
+        }?
+    }
+}
+
+test "upstream queryselector: Page.$, Page.$$, xpath/, and ElementHandle.$ / $$" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            p.set_content(mut b, "<html><body><div class='second'><div class='inner'>A</div></div><div class='other'>B</div></body></html>")?
+
+            let found: Option<ElementHandle> = p.query_selector(mut b, ".second")?
+            assert found.is_some()
+            let missing: Option<ElementHandle> = p.query_selector(mut b, "non-existing-element")?
+            assert missing.is_none()
+
+            // ElementHandle.$ nested query
+            let .Some(sec) = found else { fail Error.NotFound { message: "expected .second" } }
+            let inner: Option<ElementHandle> = sec.query_selector(mut p, mut b, ".inner")?
+            let .Some(inh) = inner else { fail Error.NotFound { message: "expected .inner" } }
+            let text: str = inh.evaluate(mut p, mut b, "el => el.textContent")?.as_str() ?? ""
+            assert text == "A"
+            inh.dispose(mut p, mut b)?
+            sec.dispose(mut p, mut b)?
+
+            // Page.$$ returns all matching handles
+            let divs: Vec<ElementHandle> = p.query_selector_all(mut b, "body > div")?
+            assert divs.len() == 2u64
+            let t0: str = divs[0].evaluate(mut p, mut b, "el => el.textContent")?.as_str() ?? ""
+            let t1: str = divs[1].evaluate(mut p, mut b, "el => el.textContent")?.as_str() ?? ""
+            assert t0 == "A" && t1 == "B"
+
+            // xpath/ query handler
+            let xp_some: Vec<ElementHandle> = p.query_selector_all(mut b, "xpath/html/body/div")?
+            assert xp_some.len() == 2u64
+            let xp_none: Vec<ElementHandle> = p.query_selector_all(mut b, "xpath/html/body/nope")?
+            assert xp_none.is_empty()
+        }?
+    }
+}

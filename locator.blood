@@ -1,0 +1,257 @@
+namespace bloodwire
+
+/// Creates a `Locator` for `selector` (supports CSS, `::-p-text(...)`, `text/...`,
+/// `::-p-xpath(...)`, `xpath/...`, `>>>` shadow DOM, and comma-separated selectors).
+pub fn Page.locator(_p: Page, selector: str) -> Locator {
+    Locator { selector: selector.clone() }
+}
+
+pub fn Locator.set_timeout(l: Locator, timeout_ms: u64) -> Locator {
+    Locator {
+        selector: l.selector.clone(),
+        timeout_ms,
+        visibility: l.visibility.clone(),
+        ensure_in_viewport: l.ensure_in_viewport,
+        wait_for_enabled: l.wait_for_enabled,
+    }
+}
+
+pub fn Locator.set_visibility(l: Locator, visibility: str) -> Locator {
+    Locator {
+        selector: l.selector.clone(),
+        timeout_ms: l.timeout_ms,
+        visibility: visibility.clone(),
+        ensure_in_viewport: l.ensure_in_viewport,
+        wait_for_enabled: l.wait_for_enabled,
+    }
+}
+
+pub fn Locator.set_ensure_in_viewport(l: Locator, ensure: bool) -> Locator {
+    Locator {
+        selector: l.selector.clone(),
+        timeout_ms: l.timeout_ms,
+        visibility: l.visibility.clone(),
+        ensure_in_viewport: ensure,
+        wait_for_enabled: l.wait_for_enabled,
+    }
+}
+
+pub fn Locator.set_wait_for_enabled(l: Locator, wait: bool) -> Locator {
+    Locator {
+        selector: l.selector.clone(),
+        timeout_ms: l.timeout_ms,
+        visibility: l.visibility.clone(),
+        ensure_in_viewport: l.ensure_in_viewport,
+        wait_for_enabled: wait,
+    }
+}
+
+/// Waits for the locator's element to match all configured preconditions and returns its `ElementHandle`.
+pub fn Locator.wait_handle(l: Locator, mut p: Page, mut b: Browser) -> ElementHandle
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let deadline: u64 = deadline_from_ms(l.timeout_ms)
+    if is_aria_selector(l.selector) {
+        return locator_wait_aria(l, mut p, mut b, deadline)?
+    }
+    let expr: str = locator_query_expr(l.selector, l.visibility, l.wait_for_enabled)
+    let params: str = "{\"expression\":${json_str(expr)},\"returnByValue\":false,\"awaitPromise\":false}"
+
+    loop {
+        let res_attempt: std.Result<std.json.Value, Error> = try {
+            std.Result.Ok(p.send(mut b, "Runtime.evaluate", params)?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        match move res_attempt {
+            .Ok(res) => {
+                p.process_events(mut b)
+                if res.get_view("result") is .Some(obj) {
+                    let oid: str = val_str(obj, "objectId")
+                    let sub: str = val_str(obj, "subtype")
+                    if !oid.is_empty() && sub != "null" {
+                        return ElementHandle { session_id: p.session_id.clone(), object_id: move oid }
+                    }
+                }
+            },
+            .Err(e) => {
+                if !e.is_stale() {
+                    fail e
+                }
+            },
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            fail Error.Timeout { what: "Waiting for locator `${l.selector}` timed out after ${l.timeout_ms}ms" }
+        }
+        let rem_ms: u64 = (deadline - now) / 1_000_000u64
+        let slice_ms: u64 = std.num.min(rem_ms, 16u64)
+        let _ = b.conn.pump(std.num.max(slice_ms, 1u64)) catch {
+            Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => false,
+        }
+        p.process_events(mut b)
+    }
+}
+
+/// Waits for the locator's element to satisfy its preconditions and disposes the handle.
+pub fn Locator.wait(l: Locator, mut p: Page, mut b: Browser)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let h: ElementHandle = l.wait_handle(mut p, mut b)?
+    h.dispose(mut p, mut b)?
+}
+
+/// Waits for the element to become actionable, scrolls into view if enabled, and clicks it.
+pub fn Locator.click(l: Locator, mut p: Page, mut b: Browser, opts: ClickOptions = ClickOptions {})
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let h: ElementHandle = l.wait_handle(mut p, mut b)?
+    if l.ensure_in_viewport {
+        let _ = p.send(mut b, "DOM.scrollIntoViewIfNeeded", "{\"objectId\":${json_str(h.object_id)}}") catch {
+            Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => std.json.Value.Null,
+        }
+    }
+    let .Some(bx) = h.bounding_box(mut p, mut b) else {
+        dispose_handle_best_effort(h, mut p, mut b)
+        fail Error.NotFound { message: "Locator `${l.selector}` has no clickable bounding box" }
+    }
+    let click_res: std.Result<bool, Error> = try {
+        p.mouse_click_with(mut b, bx.x + bx.width / 2.0, bx.y + bx.height / 2.0, opts)?
+        std.Result.Ok(true)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    dispose_handle_best_effort(h, mut p, mut b)
+    match move click_res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+/// Waits for the element to become actionable, scrolls into view if enabled, and hovers over it.
+pub fn Locator.hover(l: Locator, mut p: Page, mut b: Browser)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let h: ElementHandle = l.wait_handle(mut p, mut b)?
+    if l.ensure_in_viewport {
+        let _ = p.send(mut b, "DOM.scrollIntoViewIfNeeded", "{\"objectId\":${json_str(h.object_id)}}") catch {
+            Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => std.json.Value.Null,
+        }
+    }
+    let .Some(bx) = h.bounding_box(mut p, mut b) else {
+        dispose_handle_best_effort(h, mut p, mut b)
+        fail Error.NotFound { message: "Locator `${l.selector}` has no bounding box" }
+    }
+    let hover_res: std.Result<bool, Error> = try {
+        p.mouse_move(mut b, bx.x + bx.width / 2.0, bx.y + bx.height / 2.0)?
+        std.Result.Ok(true)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    dispose_handle_best_effort(h, mut p, mut b)
+    match move hover_res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+/// Waits for an `<input>`, `<textarea>`, `<select>`, or `[contenteditable]` element and fills `value`.
+pub fn Locator.fill(l: Locator, mut p: Page, mut b: Browser, value: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let h: ElementHandle = l.wait_handle(mut p, mut b)?
+    if l.ensure_in_viewport {
+        let _ = p.send(mut b, "DOM.scrollIntoViewIfNeeded", "{\"objectId\":${json_str(h.object_id)}}") catch {
+            Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => std.json.Value.Null,
+        }
+    }
+    let fill_res: std.Result<bool, Error> = try {
+        let tag: str = h.evaluate(mut p, mut b, "el => (el.tagName || '').toLowerCase()")?.as_str() ?? ""
+        if tag == "select" {
+            let _ = h.select(mut p, mut b, [value.clone()])?
+        } else {
+            let _ = h.evaluate(
+                mut p,
+                mut b,
+                "(el, val) => { el.focus(); if ('value' in el) { el.value = val; } else if (el.isContentEditable) { el.textContent = val; } el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return true; }",
+                [json_str(value)],
+            )?
+        }
+        std.Result.Ok(true)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    dispose_handle_best_effort(h, mut p, mut b)
+    match move fill_res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn dispose_handle_best_effort(h: ElementHandle, mut p: Page, mut b: Browser)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let _ = try {
+        h.dispose(mut p, mut b)?
+        true
+    } catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => false,
+    }
+}
+
+priv fn locator_wait_aria(
+    l: Locator,
+    mut p: Page,
+    mut b: Browser,
+    deadline: u64,
+) -> ElementHandle
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    loop {
+        if p.query_aria_one(mut b, l.selector)? is .Some(h) {
+            let ok: bool = try {
+                let vis_ok: bool = if l.visibility == "visible" {
+                    h.is_visible(mut p, mut b)?
+                } else if l.visibility == "hidden" {
+                    !(h.is_visible(mut p, mut b)?)
+                } else {
+                    true
+                }
+                let en_ok: bool = if l.wait_for_enabled {
+                    h.evaluate(mut p, mut b, "el => el.disabled !== true && el.getAttribute('aria-disabled') !== 'true'")?.as_bool() ?? true
+                } else {
+                    true
+                }
+                vis_ok && en_ok
+            } catch {
+                Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => false,
+            }
+            if ok {
+                return h
+            }
+            dispose_handle_best_effort(h, mut p, mut b)
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            fail Error.Timeout { what: "Waiting for locator `${l.selector}` timed out after ${l.timeout_ms}ms" }
+        }
+        let rem_ms: u64 = (deadline - now) / 1_000_000u64
+        let _ = b.conn.pump(std.num.min(std.num.max(rem_ms, 1u64), 16u64)) catch {
+            Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => false,
+        }
+        p.process_events(mut b)
+    }
+}
+
+priv fn locator_query_expr(selector: str, visibility: str, wait_for_enabled: bool) -> str {
+    let sel_j: str = json_str(selector)
+    let vis_j: str = json_str(visibility)
+    let en_j: str = if wait_for_enabled { "true" } else { "false" }
+    "(() => {\n  const raw = $sel_j;\n  const vis = $vis_j;\n  const needEnabled = $en_j;\n  function splitTop(s) {\n    const parts = []; let cur = '', dp = 0, db = 0, q = '';\n    for (let i = 0; i < s.length; i++) {\n      const c = s[i];\n      if (q) { cur += c; if (c === q && s[i-1] !== '\\\\') q = ''; continue; }\n      if (c === '\"' || c === \"'\") { q = c; cur += c; continue; }\n      if (c === '(') dp++; else if (c === ')' && dp > 0) dp--;\n      else if (c === '[') db++; else if (c === ']' && db > 0) db--;\n      else if (c === ',' && dp === 0 && db === 0) { if (cur.trim()) parts.push(cur.trim()); cur = ''; continue; }\n      cur += c;\n    }\n    if (cur.trim()) parts.push(cur.trim());\n    return parts;\n  }\n  function queryText(root, needle) {\n    const clean = needle.replace(/^['\"]|['\"]$/g, '').trim();\n    let found = null;\n    const walk = (node) => {\n      const els = node.querySelectorAll ? node.querySelectorAll('*') : [];\n      for (const el of els) {\n        const t = (el.innerText || el.textContent || '').trim();\n        if (t.includes(clean)) {\n          let deeper = false;\n          for (const ch of el.children) { if (((ch.innerText || ch.textContent || '').trim()).includes(clean)) { deeper = true; break; } }\n          if (!deeper) return el;\n        }\n        if (el.shadowRoot) { const r = walk(el.shadowRoot); if (r) return r; }\n      }\n      return null;\n    };\n    found = walk(root);\n    return found;\n  }\n  function queryOne(sel) {\n    if (sel.includes('>>>')) {\n      const segs = sel.split('>>>').map(x => x.trim()).filter(Boolean);\n      let root = document;\n      let cur = null;\n      for (const seg of segs) {\n        cur = root.querySelector ? root.querySelector(seg) : null;\n        if (!cur) return null;\n        root = cur.shadowRoot || cur;\n      }\n      return cur;\n    }\n    if (sel.startsWith('::-p-text(') && sel.endsWith(')')) {\n      return queryText(document, sel.slice(10, -1));\n    }\n    if (sel.startsWith('text/')) {\n      return queryText(document, sel.slice(5));\n    }\n    if (sel.startsWith('::-p-xpath(') && sel.endsWith(')')) {\n      try { return document.evaluate(sel.slice(11, -1), document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; } catch { return null; }\n    }\n    if (sel.startsWith('xpath/')) {\n      try { return document.evaluate(sel.slice(6), document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue; } catch { return null; }\n    }\n    try { return document.querySelector(sel); } catch { return null; }\n  }\n  function isVisible(el) {\n    if (!el || !el.isConnected) return false;\n    const st = window.getComputedStyle(el);\n    if (!st || st.visibility === 'hidden' || st.display === 'none') return false;\n    const r = el.getBoundingClientRect();\n    return (r.width > 0 && r.height > 0) || el.getClientRects().length > 0;\n  }\n  function isEnabled(el) {\n    if (el.disabled === true) return false;\n    if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;\n    const fs = el.closest ? el.closest('fieldset[disabled]') : null;\n    if (fs) return false;\n    return true;\n  }\n  for (const part of splitTop(raw)) {\n    const el = queryOne(part);\n    if (!el) continue;\n    if (vis === 'visible' && !isVisible(el)) continue;\n    if (vis === 'hidden' && isVisible(el)) continue;\n    if (needEnabled && !isEnabled(el)) continue;\n    return el;\n  }\n  return null;\n})()\n//# sourceURL=pptr:evaluate\n"
+}

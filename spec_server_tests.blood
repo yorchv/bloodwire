@@ -1,0 +1,306 @@
+namespace bloodwire
+
+/// Dynamic route action for `SpecServer`, matching upstream Puppeteer's `TestServer`.
+pub enum SpecRoute {
+    Redirect { to: str },
+    Respond { status: u16, reason: str, headers: Vec<(str, str)>, body: str },
+    EchoHeaders,
+    BasicAuth { expected_header: str, body: str },
+    DestroySocket,
+}
+
+/// Shared route configuration for one `SpecServer` instance.
+pub struct SpecServerState {
+    pub root: str,
+    pub routes: Map<str, SpecRoute>,
+}
+
+/// Runs `body(prefix, mut b, mut p)` against a live local HTTP/1.1 server serving upstream
+/// Puppeteer's `testdata/` fixtures plus optional per-test `routes`, and a fresh `Browser` + `Page`.
+@inline
+pub fn with_spec_page(
+    move routes: Map<str, SpecRoute>,
+    body: (str, mut Browser, mut Page) -> () fails E,
+)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Error, E }
+{
+    let root: str = "testdata"
+    let state: SpecServerState = SpecServerState { root: move root, routes: move routes }
+    let shared_state: std.sync.Shared<std.sync.Mutex<SpecServerState>> = std.sync.Shared.new_mutex(move state)
+    defer { std.sync.Shared.release_mutex(move shared_state) }
+
+    let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+    defer { std.sync.Channel.release(move port_ch) }
+
+    scope {
+        let srv = fork {
+            let srv_state: std.sync.Shared<std.sync.Mutex<SpecServerState>> = shared_state.share()
+            run_spec_server(port_ch.sink(), move srv_state)
+        }
+        defer { srv.cancel() }
+        let port: u16 = port_ch.recv() catch {
+            std.sync.ChannelClosed {} => fail Error.Transport { message: "spec server failed to bind" },
+        }
+        if port == 0u16 {
+            fail Error.Transport { message: "spec server failed to bind port" }
+        }
+        let prefix: str = "http://localhost:$port"
+        let browser: Browser = launch(LaunchOptions { timeout_ms: 20_000u64 })?
+        defer { browser.close() }
+        let ctx: str = browser.create_context()?
+        let page: Page = browser.new_page(Option.Some(ctx.clone()))?
+        body(prefix, mut browser, mut page)?
+        browser.dispose_context(ctx)?
+    }
+}
+
+/// Runs `body(prefix, mut b)` with a live `SpecServer` and `Browser` (for multi-context tests).
+@inline
+pub fn with_spec_browser(
+    move routes: Map<str, SpecRoute>,
+    body: (str, mut Browser) -> () fails E,
+)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Error, E }
+{
+    let root: str = "testdata"
+    let state: SpecServerState = SpecServerState { root: move root, routes: move routes }
+    let shared_state: std.sync.Shared<std.sync.Mutex<SpecServerState>> = std.sync.Shared.new_mutex(move state)
+    defer { std.sync.Shared.release_mutex(move shared_state) }
+
+    let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+    defer { std.sync.Channel.release(move port_ch) }
+
+    scope {
+        let srv = fork {
+            let srv_state: std.sync.Shared<std.sync.Mutex<SpecServerState>> = shared_state.share()
+            run_spec_server(port_ch.sink(), move srv_state)
+        }
+        defer { srv.cancel() }
+        let port: u16 = port_ch.recv() catch {
+            std.sync.ChannelClosed {} => fail Error.Transport { message: "spec server failed to bind" },
+        }
+        if port == 0u16 {
+            fail Error.Transport { message: "spec server failed to bind port" }
+        }
+        let prefix: str = "http://localhost:$port"
+        let browser: Browser = launch(LaunchOptions { timeout_ms: 20_000u64 })?
+        defer { browser.close() }
+        body(prefix, mut browser)?
+    }
+}
+
+/// Reads PNG `(width, height)` directly from a base64 PNG string's 24-byte IHDR header.
+pub fn png_dimensions(png_b64: str) -> (u64, u64) fails { Error } {
+    let raw: Vec<u8> = std.enc.base64_decode_vec(png_b64, std.enc.Base64.Standard) catch {
+        std.Malformed { .. } => fail Error.Json { message: "invalid base64 PNG" },
+    }
+    if raw.len() < 24u64 || raw[0] != 137u8 || raw[1] != 80u8 || raw[2] != 78u8 || raw[3] != 71u8 {
+        fail Error.Json { message: "not a valid PNG header" }
+    }
+    let w: u64 = (raw[16].to_u64() << 24u64) | (raw[17].to_u64() << 16u64) | (raw[18].to_u64() << 8u64) | raw[19].to_u64()
+    let h: u64 = (raw[20].to_u64() << 24u64) | (raw[21].to_u64() << 16u64) | (raw[22].to_u64() << 8u64) | raw[23].to_u64()
+    (w, h)
+}
+
+priv fn run_spec_server(
+    move port_sink: std.sync.Sink<u16>,
+    move state: std.sync.Shared<std.sync.Mutex<SpecServerState>>,
+)
+    needs { std.sys.Fs, std.sys.Net }
+{
+    let ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse("127.0.0.1") catch {
+        std.Malformed { .. } => {
+            let _ = port_sink.try_send(0u16)
+            std.sync.Sink.release(move port_sink)
+            std.sync.Shared.release_mutex(move state)
+            return ()
+        },
+    }
+    let listener_res: std.Result<std.os.Fd, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.Net.listen(std.sys.SocketAddr.V4 { ip, port: 0u16 }, std.sys.ListenOptions {})?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let .Ok(listener) = move listener_res else {
+        let _ = port_sink.try_send(0u16)
+        std.sync.Sink.release(move port_sink)
+        std.sync.Shared.release_mutex(move state)
+        return ()
+    }
+    let port: u16 = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { .. } => 0u16,
+    }
+    let _ = port_sink.try_send(port)
+    std.sync.Sink.release(move port_sink)
+    if port == 0u16 {
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release_mutex(move state)
+        return ()
+    }
+    loop {
+        let client_res: std.Result<std.os.Fd, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.Net.accept(listener)?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        match move client_res {
+            .Err(_) => break,
+            .Ok(conn) => {
+                handle_spec_conn(move conn, state)
+            },
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn handle_spec_conn(
+    move conn: std.os.Fd,
+    state: std.sync.Shared<std.sync.Mutex<SpecServerState>>,
+)
+    needs { std.sys.Fs, std.sys.Net }
+{
+    let req_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_096u64)
+    let got: u64 = std.sys.Net.recv_upto(conn, mut req_buf, 8_192u64) catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    if got == 0u64 {
+        std.sys.Net.close_quiet(move conn)
+        return ()
+    }
+    let req_text: str = req_buf.to_str() catch { std.Malformed { .. } => "GET / HTTP/1.1" }
+    let path: str = parse_http_path(req_text)
+
+    let route_opt: Option<SpecRoute> = std.sync.Shared.with_mutex(state) { mut st =>
+        match st.routes.get_view(path) {
+            .Some(r) => {
+                let cloned: SpecRoute = match r {
+                    .Redirect { to } => SpecRoute.Redirect { to: to.clone() },
+                    .Respond { status, reason, headers, body } => SpecRoute.Respond {
+                        status,
+                        reason: reason.clone(),
+                        headers: headers.clone(),
+                        body: body.clone(),
+                    },
+                    .EchoHeaders => SpecRoute.EchoHeaders,
+                    .BasicAuth { expected_header, body } => SpecRoute.BasicAuth { expected_header: expected_header.clone(), body: body.clone() },
+                    .DestroySocket => SpecRoute.DestroySocket,
+                }
+                Option.Some(move cloned)
+            },
+            .None => Option.None,
+        }
+    }
+
+    if route_opt is .Some(route) {
+        match move route {
+            .EchoHeaders => {
+                let body: str = req_text.clone()
+                let hdr: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hdr.len() + body.len())
+                out.push_str(hdr)
+                out.push_str(body)
+                let _ = send_quiet(conn, out.view_of())
+                std.sys.Net.close_quiet(move conn)
+                return ()
+            },
+            .BasicAuth { expected_header, body } => {
+                let lower_req: str = std.text.ascii_lower_str(req_text)
+                let needle: str = "authorization: ${std.text.ascii_lower_str(expected_header)}"
+                if lower_req.contains(needle) {
+                    let hdr: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+                    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hdr.len() + body.len())
+                    out.push_str(hdr)
+                    out.push_str(body)
+                    let _ = send_quiet(conn, out.view_of())
+                } else {
+                    let resp: str = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized"
+                    let _ = send_quiet(conn, resp)
+                }
+                std.sys.Net.close_quiet(move conn)
+                return ()
+            },
+            .DestroySocket => {
+                std.sys.Net.close_quiet(move conn)
+                return ()
+            },
+            .Redirect { to } => {
+                let resp: str = "HTTP/1.1 302 Found\r\nLocation: $to\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                let _ = send_quiet(conn, resp)
+                std.sys.Net.close_quiet(move conn)
+                return ()
+            },
+            .Respond { status, reason, headers, body } => {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                out.push_str("HTTP/1.1 $status $reason\r\n")
+                for h in headers {
+                    let (hk, hv) = h
+                    out.push_str("$hk: $hv\r\n")
+                }
+                if status != 204u16 {
+                    out.push_str("Content-Length: ${body.len()}\r\n")
+                }
+                out.push_str("Connection: close\r\n\r\n")
+                if status != 204u16 {
+                    out.push_str(body)
+                }
+                let _ = send_quiet(conn, out.view_of())
+                std.sys.Net.close_quiet(move conn)
+                return ()
+            },
+        }
+    }
+
+    let root: str = std.sync.Shared.with_mutex(state) { mut st => st.root.clone() }
+    let clean_path: str = if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
+    let full: str = "$root/$clean_path"
+    let file_res: std.Result<Vec<u8>, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.Fs.read(full)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match move file_res {
+        .Ok(bytes) => {
+            let ct: str = content_type_for(clean_path)
+            let hdr: str = "HTTP/1.1 200 OK\r\nContent-Type: $ct\r\nContent-Length: ${bytes.len()}\r\nConnection: close\r\n\r\n"
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hdr.len() + bytes.len())
+            out.push_str(hdr)
+            out.push_bytes(bytes.view_of())
+            let _ = send_quiet(conn, out.view_of())
+        },
+        .Err(_) => {
+            let resp: str = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found"
+            let _ = send_quiet(conn, resp)
+        },
+    }
+    std.sys.Net.close_quiet(move conn)
+}
+
+priv fn send_quiet(conn: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(conn, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn parse_http_path(req: str) -> str {
+    let sp1: u64 = req.find(" ") catch { std.NotFound {} => return "/" }
+    let rest: str = req[(sp1 + 1u64)..req.len()].clone()
+    let sp2: u64 = rest.find(" ") catch { std.NotFound {} => rest.len() }
+    let raw_target: str = rest[0..sp2].clone()
+    let q: u64 = raw_target.find("?") catch { std.NotFound {} => raw_target.len() }
+    raw_target[0..q].clone()
+}
+
+priv fn content_type_for(path: str) -> str {
+    if path.ends_with(".html") { "text/html; charset=utf-8" }
+    else if path.ends_with(".js") { "application/javascript; charset=utf-8" }
+    else if path.ends_with(".css") { "text/css; charset=utf-8" }
+    else if path.ends_with(".json") { "application/json; charset=utf-8" }
+    else if path.ends_with(".png") { "image/png" }
+    else { "application/octet-stream" }
+}

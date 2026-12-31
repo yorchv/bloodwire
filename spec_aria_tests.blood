@@ -1,0 +1,46 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/ariaqueryhandler.test.ts
+
+test "upstream aria: aria/ and ::-p-aria() selectors by name, role, spaces, and $$" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            // Name matching + non-breaking spaces vs plain spaces
+            p.set_content(mut b, "<button id='btn1' role='button'>Submit button and some spaces</button><button id='btn2' role='button'>Cancel</button><a href='#x' id='lnk'>Cancel</a>")?
+
+            let .Some(b1) = p.query_selector(mut b, "aria/Submit button and some spaces")? else {
+                fail Error.NotFound { message: "expected aria/Submit button" }
+            }
+            assert (b1.evaluate(mut p, mut b, "el => el.id")?.as_str() ?? "") == "btn1"
+            b1.dispose(mut p, mut b)?
+
+            // Partial name must NOT match
+            assert p.query_selector(mut b, "aria/ubmit button and some spaces")?.is_none()
+
+            // Disambiguate by role: aria/Cancel[role="button"] vs aria/Cancel[role="link"]
+            let .Some(cb) = p.query_selector(mut b, "aria/Cancel[role=\"button\"]")? else {
+                fail Error.NotFound { message: "expected button Cancel" }
+            }
+            assert (cb.evaluate(mut p, mut b, "el => el.id")?.as_str() ?? "") == "btn2"
+            cb.dispose(mut p, mut b)?
+
+            let .Some(cl) = p.query_selector(mut b, "aria/Cancel[role=\"link\"]")? else {
+                fail Error.NotFound { message: "expected link Cancel" }
+            }
+            assert (cl.evaluate(mut p, mut b, "el => el.id")?.as_str() ?? "") == "lnk"
+            cl.dispose(mut p, mut b)?
+
+            // query_selector_all by role only: aria/[role="button"] -> 2 buttons
+            let all_btns: Vec<ElementHandle> = p.query_selector_all(mut b, "aria/[role=\"button\"]")?
+            assert all_btns.len() == 2u64
+            for h in move all_btns {
+                h.dispose(mut p, mut b)?
+            }
+
+            // Locator with ::-p-aria(...)
+            p.set_content(mut b, "<button onclick=\"this.innerText='aria-clicked'\">Press Me</button>")?
+            p.locator("::-p-aria(Press Me[role=\"button\"])").click(mut p, mut b)?
+            assert (p.eval_selector(mut b, "button", "el => el.innerText")?.as_str() ?? "") == "aria-clicked"
+        }?
+    }
+}

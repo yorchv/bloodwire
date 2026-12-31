@@ -1,0 +1,161 @@
+namespace bloodwire
+
+priv struct AriaQuery {
+    name: str,
+    role: str,
+}
+
+/// Returns true if `selector` uses Puppeteer's `aria/...` or `::-p-aria(...)` syntax.
+pub fn is_aria_selector(selector: str) -> bool {
+    selector.starts_with("aria/") || (selector.starts_with("::-p-aria(") && selector.ends_with(")"))
+}
+
+priv fn parse_aria_selector(selector: str) -> AriaQuery {
+    let body: str = if selector.starts_with("aria/") {
+        selector[5..selector.len()].clone()
+    } else if selector.starts_with("::-p-aria(") && selector.ends_with(")") {
+        selector[10..selector.len() - 1u64].clone()
+    } else {
+        selector.clone()
+    }
+
+    // Parse optional `[role="..."]` and `[name="..."]` suffix attributes, matching Puppeteer's parseAriaSelector.
+    let role: str = ""
+    let attr_name: str = ""
+    let prefix: str = body.clone()
+
+    let bracket_pos: Option<u64> = try {
+        Option.Some(body.find("[")?)
+    } catch {
+        std.NotFound {} => Option.None,
+    }
+    if bracket_pos is .Some(bp) {
+        prefix = body[0..bp].clone()
+        let rest: str = body[bp..body.len()].clone()
+        role = extract_aria_attr(rest, "role")
+        attr_name = extract_aria_attr(rest, "name")
+    }
+
+    let final_name: str = if !attr_name.is_empty() { move attr_name } else { move prefix }
+    AriaQuery { name: move final_name, role: move role }
+}
+
+priv fn extract_aria_attr(attrs: str, key: str) -> str {
+    let needle: str = "[$key="
+    let pos: u64 = attrs.find(needle) catch {
+        std.NotFound {} => return "",
+    }
+    let after: str = attrs[pos + needle.len()..attrs.len()]
+    let end_pos: u64 = after.find("]") catch {
+        std.NotFound {} => return "",
+    }
+    let raw: str = after[0..end_pos].trim()
+    if raw.len() >= 2u64 {
+        let first: u8 = raw.byte(0u64)
+        let last: u8 = raw.byte(raw.len() - 1u64)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return raw[1..raw.len() - 1u64].clone()
+        }
+    }
+    move raw
+}
+
+/// Queries the first element matching an `aria/...` or `::-p-aria(...)` selector via `Accessibility.queryAXTree`.
+pub fn Page.query_aria_one(mut p: Page, mut b: Browser, selector: str) -> Option<ElementHandle>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let all: Vec<ElementHandle> = p.query_aria_all(mut b, selector, 1u64)?
+    if all.is_empty() {
+        Option.None
+    } else {
+        Option.Some(all[0].clone())
+    }
+}
+
+/// Queries all elements matching an `aria/...` or `::-p-aria(...)` selector via `Accessibility.queryAXTree`.
+pub fn Page.query_aria_all(
+    mut p: Page,
+    mut b: Browser,
+    selector: str,
+    limit: u64 = 0u64,
+) -> Vec<ElementHandle>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let q: AriaQuery = parse_aria_selector(selector)
+    let doc: std.json.Value = p.send(mut b, "DOM.getDocument", "{\"depth\":0}")?
+    let root_bnid: i64 = if doc.get_view("root") is .Some(r) { val_i64(r, "backendNodeId", 0i64) } else { 0i64 }
+    if root_bnid <= 0i64 {
+        return []
+    }
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("{\"backendNodeId\":$root_bnid")
+    if !q.name.is_empty() {
+        buf.push_str(",\"accessibleName\":")
+        buf.push_str(json_str(q.name))
+    }
+    if !q.role.is_empty() {
+        buf.push_str(",\"role\":")
+        buf.push_str(json_str(q.role))
+    }
+    buf.push_byte('}')
+    let qparams: str = buf.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "bad utf8 in queryAXTree at $at" },
+    }
+    let ax_res: std.json.Value = p.send(mut b, "Accessibility.queryAXTree", qparams)?
+    p.process_events(mut b)
+
+    let bnids: Vec<i64> = []
+    if ax_res.get_view("nodes") is .Some(nval) {
+        match nval {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let node: view std.json.Value = items[i]
+                    if val_bool(node, "ignored", false) {
+                        continue
+                    }
+                    let bnid: i64 = val_i64(node, "backendDOMNodeId", 0i64)
+                    if bnid <= 0i64 {
+                        continue
+                    }
+                    let nrole: str = if node.get_view("role") is .Some(rv) { val_str(rv, "value") } else { "" }
+                    if q.role.is_empty() && (nrole == "StaticText" || nrole == "InlineTextBox" || nrole == "LineBreak") {
+                        continue
+                    }
+                    bnids.push(bnid)
+                    if limit > 0u64 && bnids.len() >= limit {
+                        break
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    let out: Vec<ElementHandle> = []
+    if bnids.is_empty() {
+        return out
+    }
+    // Pipeline all DOM.resolveNode calls in a single flush + RTT.
+    let sid_opt: Option<str> = Option.Some(p.session_id.clone())
+    let req_ids: Vec<u64> = []
+    for bnid in bnids {
+        let rid: u64 = b.conn.queue(sid_opt, "DOM.resolveNode", "{\"backendNodeId\":$bnid}")?
+        req_ids.push(rid)
+    }
+    b.conn.flush()?
+    let replies: Map<u64, std.json.Value> = b.conn.collect_responses(req_ids.view_of(), true)?
+    for rid in req_ids {
+        if replies.get_view(rid) is .Some(rv) {
+            if rv.get_view("object") is .Some(obj) {
+                let oid: str = val_str(obj, "objectId")
+                if !oid.is_empty() {
+                    out.push(ElementHandle { session_id: p.session_id.clone(), object_id: move oid })
+                }
+            }
+        }
+    }
+    out
+}

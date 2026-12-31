@@ -1,0 +1,42 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/waittask.test.ts
+
+test "upstream waittask: wait_for_function survives reload across execution context disposal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            let _ = p.evaluate_on_new_document(mut b, "globalThis.__RELOADED = true;")?
+            let v: std.json.Value = p.wait_for_function(
+                mut b,
+                "(() => { if (!globalThis.__RELOADED) { window.location.reload(); return false; } return true; })()",
+                8_000u64,
+                50u64,
+            )?
+            assert v.as_bool() ?? false
+        }?
+    }
+}
+
+test "upstream waittask: wait_for_selector_with visible, hidden, and shadow DOM >>>" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            // Wait for element becoming visible after timer
+            p.set_content(mut b, "<div id='box' style='display:none;width:20px;height:20px'>hi</div><script>setTimeout(() => { document.getElementById('box').style.display = 'block'; }, 80);</script>")?
+            let vis: Option<ElementHandle> = p.wait_for_selector_with(mut b, "#box", WaitForSelectorOptions { visible: true, timeout_ms: 5_000u64 })?
+            assert vis.is_some()
+
+            // Wait for element becoming hidden after timer
+            let _ = p.evaluate(mut b, "setTimeout(() => { document.getElementById('box').style.display = 'none'; }, 80)")?
+            let hid: Option<ElementHandle> = p.wait_for_selector_with(mut b, "#box", WaitForSelectorOptions { hidden: true, timeout_ms: 5_000u64 })?
+            assert hid.is_none()
+
+            // Wait for element inside open shadow DOM (`div >>> h1`)
+            p.set_content(mut b, "<div id='host'></div><script>const sr = document.getElementById('host').attachShadow({mode:'open'}); setTimeout(() => { const h = document.createElement('h1'); h.textContent = 'inside'; sr.appendChild(h); }, 60);</script>")?
+            let sh: Option<ElementHandle> = p.wait_for_selector_with(mut b, "div >>> h1", WaitForSelectorOptions { timeout_ms: 5_000u64 })?
+            let .Some(el) = sh else { fail Error.NotFound { message: "expected shadow h1" } }
+            assert (el.evaluate(mut p, mut b, "e => e.textContent")?.as_str() ?? "") == "inside"
+            el.dispose(mut p, mut b)?
+        }?
+    }
+}

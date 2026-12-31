@@ -1,0 +1,237 @@
+namespace bloodwire
+
+/// Dispatches a `touchStart` event at `(x, y)` (`page.touchscreen.touchStart`).
+pub fn Page.touch_start(mut p: Page, mut b: Browser, x: f64, y: f64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let _ = p.touch_start_id(mut b, x, y)?
+}
+
+priv fn Page.touch_start_id(mut p: Page, mut b: Browser, x: f64, y: f64) -> i64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    p.touch_id_seq += 1i64
+    let tid: i64 = p.touch_id_seq
+    p.active_touches.push((tid, x, y))
+    let pts: str = encode_touch_points([(tid, x, y)])
+    let mods: i64 = p.current_modifiers()
+    let params: str = "{\"type\":\"touchStart\",\"touchPoints\":$pts,\"modifiers\":$mods}"
+    let _ = p.send(mut b, "Input.dispatchTouchEvent", params)?
+    p.process_events(mut b)
+    tid
+}
+
+/// Dispatches a `touchEnd` event releasing the most recently started touch (`page.touchscreen.touchEnd`).
+pub fn Page.touch_end(mut p: Page, mut b: Browser)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if p.active_touches.is_empty() {
+        let mods: i64 = p.current_modifiers()
+        let _ = p.send(mut b, "Input.dispatchTouchEvent", "{\"type\":\"touchEnd\",\"touchPoints\":[],\"modifiers\":$mods}")?
+        p.process_events(mut b)
+        return ()
+    }
+    let last_idx: u64 = p.active_touches.len() - 1u64
+    let (tid, _, _) = p.active_touches[last_idx]
+    p.touch_end_id(mut b, tid)?
+}
+
+priv fn Page.touch_end_id(mut p: Page, mut b: Browser, tid: i64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    p.active_touches.retain { pt =>
+        let (id, _, _) = pt
+        id != tid
+    }
+    let pts: str = encode_touch_points(p.active_touches)
+    let mods: i64 = p.current_modifiers()
+    let params: str = "{\"type\":\"touchEnd\",\"touchPoints\":$pts,\"modifiers\":$mods}"
+    let _ = p.send(mut b, "Input.dispatchTouchEvent", params)?
+    p.process_events(mut b)
+}
+
+/// Taps at viewport coordinates `(x, y)` (`page.touchscreen.tap`).
+pub fn Page.tap_at(mut p: Page, mut b: Browser, x: f64, y: f64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let tid: i64 = p.touch_start_id(mut b, x, y)?
+    p.touch_end_id(mut b, tid)?
+}
+
+/// Scrolls the first element matching `selector` into view and taps its center (`page.tap`).
+pub fn Page.tap(mut p: Page, mut b: Browser, selector: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let .Some(h) = p.query_selector(mut b, selector)? else {
+        fail Error.NotFound { message: "No element found for selector: $selector" }
+    }
+    let tap_res: std.Result<bool, Error> = try {
+        h.tap(mut p, mut b)?
+        std.Result.Ok(true)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    dispose_handle_best_effort(h, mut p, mut b)
+    match move tap_res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+/// Taps the center of this element (`elementHandle.tap`).
+pub fn ElementHandle.tap(h: ElementHandle, mut p: Page, mut b: Browser)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let _ = p.send(mut b, "DOM.scrollIntoViewIfNeeded", "{\"objectId\":${json_str(h.object_id)}}") catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => std.json.Value.Null,
+    }
+    let .Some(bx) = h.bounding_box(mut p, mut b) else {
+        fail Error.NotFound { message: "Node is either not clickable or not an Element" }
+    }
+    p.tap_at(mut b, bx.x + bx.width / 2.0, bx.y + bx.height / 2.0)?
+}
+
+/// Enables or disables drag event interception (`page.setDragInterception`).
+pub fn Page.set_drag_interception(mut p: Page, mut b: Browser, enabled: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let en: str = if enabled { "true" } else { "false" }
+    let _ = p.send(mut b, "Input.setInterceptDrags", "{\"enabled\":$en}")?
+    p.drag_interception_enabled = enabled
+    p.process_events(mut b)
+}
+
+/// Returns whether drag interception is currently enabled (`page.isDragInterceptionEnabled`).
+pub fn Page.is_drag_interception_enabled(p: Page) -> bool {
+    p.drag_interception_enabled
+}
+
+/// Starts dragging this element toward `(target_x, target_y)` and returns the intercepted `DragData`.
+pub fn ElementHandle.drag(h: ElementHandle, mut p: Page, mut b: Browser, target_x: f64, target_y: f64) -> DragData
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if !p.drag_interception_enabled {
+        fail Error.Protocol { method: "Input.dispatchDragEvent", code: -1i64, message: "Drag Interception is not enabled!" }
+    }
+    let _ = p.send(mut b, "DOM.scrollIntoViewIfNeeded", "{\"objectId\":${json_str(h.object_id)}}") catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => std.json.Value.Null,
+    }
+    let .Some(bx) = h.bounding_box(mut p, mut b) else {
+        fail Error.NotFound { message: "Node is either not draggable or not an Element" }
+    }
+    let sx: f64 = bx.x + bx.width / 2.0
+    let sy: f64 = bx.y + bx.height / 2.0
+    p.last_drag_data_json = Option.None
+
+    p.mouse_move(mut b, sx, sy)?
+    p.mouse_down(mut b)?
+    p.mouse_move(mut b, target_x, target_y)?
+    p.process_events(mut b)
+
+    let deadline: u64 = deadline_from_ms(5_000u64)
+    loop {
+        if p.last_drag_data_json is .Some(raw) {
+            let data_str: str = raw.clone()
+            p.last_drag_data_json = Option.None
+            return DragData { raw_json: move data_str }
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            fail Error.Timeout { what: "Waiting for Input.dragIntercepted timed out" }
+        }
+        let rem_ms: u64 = (deadline - now) / 1_000_000u64
+        let _ = b.conn.pump(std.num.min(std.num.max(rem_ms, 1u64), 100u64))?
+        p.process_events(mut b)
+    }
+}
+
+/// Dispatches `dragEnter` over this element (`elementHandle.dragEnter`).
+pub fn ElementHandle.drag_enter(h: ElementHandle, mut p: Page, mut b: Browser, data: DragData)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    dispatch_element_drag(h, mut p, mut b, "dragEnter", data)?
+}
+
+/// Dispatches `dragOver` over this element (`elementHandle.dragOver`).
+pub fn ElementHandle.drag_over(h: ElementHandle, mut p: Page, mut b: Browser, data: DragData)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    dispatch_element_drag(h, mut p, mut b, "dragOver", data)?
+}
+
+/// Dispatches `drop` on this element (`elementHandle.drop`).
+pub fn ElementHandle.drop(h: ElementHandle, mut p: Page, mut b: Browser, data: DragData)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    dispatch_element_drag(h, mut p, mut b, "drop", data)?
+    p.clear_mouse_buttons()
+}
+
+/// Drags this element and drops it onto `target` (`elementHandle.dragAndDrop`).
+pub fn ElementHandle.drag_and_drop(h: ElementHandle, mut p: Page, mut b: Browser, target: ElementHandle)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let _ = p.send(mut b, "DOM.scrollIntoViewIfNeeded", "{\"objectId\":${json_str(target.object_id)}}") catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => std.json.Value.Null,
+    }
+    let .Some(tbx) = target.bounding_box(mut p, mut b) else {
+        fail Error.NotFound { message: "Target node has no bounding box" }
+    }
+    let tx: f64 = tbx.x + tbx.width / 2.0
+    let ty: f64 = tbx.y + tbx.height / 2.0
+    let data: DragData = h.drag(mut p, mut b, tx, ty)?
+    target.drag_enter(mut p, mut b, data)?
+    target.drag_over(mut p, mut b, data)?
+    target.drop(mut p, mut b, data)?
+}
+
+priv fn dispatch_element_drag(
+    h: ElementHandle,
+    mut p: Page,
+    mut b: Browser,
+    event_type: str,
+    data: DragData,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let _ = p.send(mut b, "DOM.scrollIntoViewIfNeeded", "{\"objectId\":${json_str(h.object_id)}}") catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => std.json.Value.Null,
+    }
+    let .Some(bx) = h.bounding_box(mut p, mut b) else {
+        fail Error.NotFound { message: "Node has no bounding box for $event_type" }
+    }
+    let x: f64 = bx.x + bx.width / 2.0
+    let y: f64 = bx.y + bx.height / 2.0
+    let mods: i64 = p.current_modifiers()
+    let params: str = "{\"type\":${json_str(event_type)},\"x\":$x,\"y\":$y,\"modifiers\":$mods,\"data\":${data.raw_json}}"
+    let _ = p.send(mut b, "Input.dispatchDragEvent", params)?
+    p.process_events(mut b)
+}
+
+priv fn encode_touch_points(pts: [(i64, f64, f64)]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..pts.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let (id, x, y) = pts[i]
+        out.push_str("{\"x\":$x,\"y\":$y,\"radiusX\":0.5,\"radiusY\":0.5,\"force\":0.5,\"id\":$id}")
+    }
+    out.push_byte(']')
+    out.to_str() catch {
+        std.Malformed { .. } => "[]",
+    }
+}

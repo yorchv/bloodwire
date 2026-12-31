@@ -1,0 +1,33 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/{elementhandle,click}.test.ts
+
+test "upstream element ext: ElementHandle focus, type_text, and click with offset" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            p.set_viewport(mut b, 500i64, 500i64, 1.0)?
+            p.set_content(mut b, "<input id='i1'/><input id='i2'/><div id='box' style='position:fixed;left:40px;top:60px;width:100px;height:80px;' onclick='window.__cx=event.clientX;window.__cy=event.clientY;'></div>")?
+
+            let .Some(i2) = p.query_selector(mut b, "#i2")? else {
+                fail Error.NotFound { message: "no #i2" }
+            }
+            i2.focus(mut p, mut b)?
+            assert (p.evaluate(mut b, "document.activeElement.id")?.as_str() ?? "") == "i2"
+            i2.type_text(mut p, mut b, "typed-via-handle")?
+            assert (p.eval_selector(mut b, "#i2", "el => el.value")?.as_str() ?? "") == "typed-via-handle"
+            i2.dispose(mut p, mut b)?
+
+            // ElementHandle.click with explicit offset_x / offset_y
+            let .Some(bx) = p.query_selector(mut b, "#box")? else {
+                fail Error.NotFound { message: "no #box" }
+            }
+            bx.click(mut p, mut b, ClickOptions {
+                offset_x: Option.Some(12.0),
+                offset_y: Option.Some(18.0),
+            })?
+            assert (p.evaluate(mut b, "window.__cx")?.as_i64() ?? 0i64) == 52i64
+            assert (p.evaluate(mut b, "window.__cy")?.as_i64() ?? 0i64) == 78i64
+            bx.dispose(mut p, mut b)?
+        }?
+    }
+}

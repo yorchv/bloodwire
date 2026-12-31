@@ -1,0 +1,8 @@
+Package {
+    name: "bloodwire_bench"
+    version: "0.1.0"
+    entry: "bloodwire_bench.main"
+    deps: [
+        Dep { name: "bloodwire", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,81 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/evaluation.test.ts
+
+test "upstream evaluation: basic arithmetic and awaited Promise" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            let r1: std.json.Value = p.evaluate(mut b, "7 * 3")?
+            assert (r1.as_i64() ?? 0i64) == 21i64
+            let r2: std.json.Value = p.evaluate(mut b, "Promise.resolve(8 * 7)")?
+            assert (r2.as_i64() ?? 0i64) == 56i64
+        }?
+    }
+}
+
+test "upstream evaluation: modify global env and read page globals (global-var.html)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.evaluate(mut b, "globalThis.globalVar = 123")?
+            assert (p.evaluate(mut b, "globalVar")?.as_i64() ?? 0i64) == 123i64
+            let _ = p.goto(mut b, "$prefix/global-var.html")?
+            assert (p.evaluate(mut b, "globalVar")?.as_i64() ?? 0i64) == 123i64
+        }?
+    }
+}
+
+test "upstream evaluation: arrays and unicode object keys" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            let is_arr: std.json.Value = p.call_function(mut b, "function(a) { return Array.isArray(a); }", ["[1,2,3]"])?
+            assert is_arr.as_bool() ?? false
+            let uni: std.json.Value = p.call_function(mut b, "function(a) { return a['中文字符']; }", ["{\"中文字符\":42}"])?
+            assert (uni.as_i64() ?? 0i64) == 42i64
+        }?
+    }
+}
+
+test "upstream evaluation: reject promise with ReferenceError, thrown string, thrown number" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            let e1: std.Result<std.json.Value, Error> = try {
+                std.Result.Ok(p.evaluate(mut b, "notExistingObject.property")?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            let .Err(err1) = e1 else { fail Error.Evaluation { message: "expected ReferenceError" } }
+            assert err1.message().contains("notExistingObject")
+
+            let e2: std.Result<std.json.Value, Error> = try {
+                std.Result.Ok(p.evaluate(mut b, "(() => { throw 'qwerty'; })()")?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            let .Err(err2) = e2 else { fail Error.Evaluation { message: "expected thrown string" } }
+            assert err2.message().contains("qwerty")
+
+            let e3: std.Result<std.json.Value, Error> = try {
+                std.Result.Ok(p.evaluate(mut b, "(() => { throw 100500; })()")?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            let .Err(err3) = e3 else { fail Error.Evaluation { message: "expected thrown number" } }
+            assert err3.message().contains("100500")
+        }?
+    }
+}
+
+test "upstream evaluation: throw Execution context was destroyed when evaluation triggers reload" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            let res: std.Result<std.json.Value, Error> = try {
+                std.Result.Ok(p.evaluate(mut b, "(() => { location.reload(); return new Promise(() => {}); })()", 5_000u64)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            let .Err(err) = res else { fail Error.Evaluation { message: "expected destroyed context error" } }
+            assert err.message().contains("Execution context was destroyed")
+        }?
+    }
+}

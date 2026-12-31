@@ -1,0 +1,476 @@
+namespace bloodwire
+
+/// Evaluates `fn_expr(this, ...args)` on this `ElementHandle` (`elementHandle.evaluate`).
+pub fn ElementHandle.evaluate(
+    h: ElementHandle,
+    mut p: Page,
+    mut b: Browser,
+    fn_expr: str,
+    args_json: [str] = [],
+) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let wrapped: str = "function(...a) { return ($fn_expr)(this, ...a); }\n//# sourceURL=pptr:evaluate\n"
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("{\"objectId\":")
+    buf.push_str(json_str(h.object_id))
+    buf.push_str(",\"functionDeclaration\":")
+    buf.push_str(json_str(wrapped))
+    buf.push_str(",\"arguments\":[")
+    for i in 0..args_json.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        buf.push_str("{\"value\":")
+        buf.push_str(args_json[i])
+        buf.push_byte('}')
+    }
+    buf.push_str("],\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true}")
+    let params: str = buf.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "invalid UTF-8 in ElementHandle.evaluate at $at" },
+    }
+    let res: std.json.Value = p.send(mut b, "Runtime.callFunctionOn", params)?
+    p.process_events(mut b)
+    if res.get_view("exceptionDetails") is .Some(ex) {
+        fail Error.Evaluation { message: format_exception_details(ex) }
+    }
+    if res.get_view("result") is .Some(obj) {
+        let val: std.json.Value = obj.get("value") catch {
+            std.NotFound {} => std.json.Value.Null,
+        }
+        return val
+    }
+    std.json.Value.Null
+}
+
+/// Queries the first descendant matching `selector` (`elementHandle.$`).
+pub fn ElementHandle.query_selector(
+    h: ElementHandle,
+    mut p: Page,
+    mut b: Browser,
+    selector: str,
+) -> Option<ElementHandle>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let fn_decl: str = selector_query_one_fn(selector)
+    let params: str = "{\"objectId\":${json_str(h.object_id)},\"functionDeclaration\":${json_str(fn_decl)},\"returnByValue\":false}"
+    let res: std.json.Value = p.send(mut b, "Runtime.callFunctionOn", params)?
+    p.process_events(mut b)
+    if res.get_view("exceptionDetails") is .Some(ex) {
+        fail Error.Evaluation { message: format_exception_details(ex) }
+    }
+    if res.get_view("result") is .Some(obj) {
+        let oid: str = val_str(obj, "objectId")
+        let sub: str = val_str(obj, "subtype")
+        if !oid.is_empty() && sub != "null" {
+            return Option.Some(ElementHandle { session_id: p.session_id.clone(), object_id: move oid })
+        }
+    }
+    Option.None
+}
+
+/// Queries all descendants matching `selector` (`elementHandle.$$`).
+pub fn ElementHandle.query_selector_all(
+    h: ElementHandle,
+    mut p: Page,
+    mut b: Browser,
+    selector: str,
+) -> Vec<ElementHandle>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let fn_decl: str = selector_query_all_fn(selector)
+    let params: str = "{\"objectId\":${json_str(h.object_id)},\"functionDeclaration\":${json_str(fn_decl)},\"returnByValue\":false}"
+    let res: std.json.Value = p.send(mut b, "Runtime.callFunctionOn", params)?
+    p.process_events(mut b)
+    if res.get_view("exceptionDetails") is .Some(ex) {
+        fail Error.Evaluation { message: format_exception_details(ex) }
+    }
+    let arr_oid: str = if res.get_view("result") is .Some(obj) { val_str(obj, "objectId") } else { "" }
+    if arr_oid.is_empty() {
+        return []
+    }
+    extract_array_handles(mut p, mut b, arr_oid)?
+}
+
+/// Returns the element's border-box bounding box in CSS pixels, or `None` if hidden/zero-size.
+pub fn ElementHandle.bounding_box(
+    h: ElementHandle,
+    mut p: Page,
+    mut b: Browser,
+) -> Option<BoundingBox>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let params: str = "{\"objectId\":${json_str(h.object_id)}}"
+    let box_res: std.Result<std.json.Value, Error> = try {
+        std.Result.Ok(p.send(mut b, "DOM.getBoxModel", params)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let .Ok(res) = move box_res else { return Option.None }
+    p.process_events(mut b)
+    let .Some(model) = res.get_view("model") else { return Option.None }
+    let .Some(border) = model.get_view("border") else { return Option.None }
+    quad_to_bounding_box(border)
+}
+
+/// Focuses this element (`elementHandle.focus`).
+pub fn ElementHandle.focus(h: ElementHandle, mut p: Page, mut b: Browser)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let _ = p.send(mut b, "DOM.focus", "{\"objectId\":${json_str(h.object_id)}}")?
+    p.process_events(mut b)
+}
+
+/// Focuses this element and types `text` (`elementHandle.type`).
+pub fn ElementHandle.type_text(h: ElementHandle, mut p: Page, mut b: Browser, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    h.focus(mut p, mut b)?
+    p.keyboard_type(mut b, text)?
+}
+
+/// Focuses the element and presses a key (`elementHandle.press`).
+pub fn ElementHandle.press(
+    h: ElementHandle,
+    mut p: Page,
+    mut b: Browser,
+    key: str,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let _ = p.send(mut b, "DOM.focus", "{\"objectId\":${json_str(h.object_id)}}")?
+    p.keyboard_press(mut b, key)?
+}
+
+/// Captures a screenshot clipped to this element's bounding box (`elementHandle.screenshot`).
+pub fn ElementHandle.screenshot(
+    h: ElementHandle,
+    mut p: Page,
+    mut b: Browser,
+    opts: ScreenshotOptions = ScreenshotOptions {},
+) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let _ = p.send(mut b, "DOM.scrollIntoViewIfNeeded", "{\"objectId\":${json_str(h.object_id)}}") catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => std.json.Value.Null,
+    }
+    let .Some(bx) = h.bounding_box(mut p, mut b) else {
+        fail Error.NotFound { message: "Node is either not clickable or not an Element (no bounding box)" }
+    }
+    let metrics: std.json.Value = p.send(mut b, "Page.getLayoutMetrics")?
+    let page_x: f64 = if metrics.get_view("cssVisualViewport") is .Some(vv) { val_f64(vv, "pageX", 0.0) } else { 0.0 }
+    let page_y: f64 = if metrics.get_view("cssVisualViewport") is .Some(vv) { val_f64(vv, "pageY", 0.0) } else { 0.0 }
+    let clip: Clip = Clip {
+        x: bx.x + page_x,
+        y: bx.y + page_y,
+        width: bx.width,
+        height: bx.height,
+        scale: 1.0,
+    }
+    let shot_opts: ScreenshotOptions = ScreenshotOptions {
+        format: opts.format.clone(),
+        full_page: false,
+        clip: Option.Some(move clip),
+        capture_beyond_viewport: opts.capture_beyond_viewport,
+        omit_background: opts.omit_background,
+        quality: opts.quality,
+        optimize_for_speed: opts.optimize_for_speed,
+        timeout_ms: opts.timeout_ms,
+    }
+    p.screenshot(mut b, shot_opts)?
+}
+
+/// Releases the remote JS object reference (`Runtime.releaseObject`).
+pub fn ElementHandle.dispose(h: ElementHandle, mut p: Page, mut b: Browser)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    p.release_object(mut b, h.object_id)?
+}
+
+/// Scrolls this element into view and clicks its center (`elementHandle.click`).
+pub fn ElementHandle.click(h: ElementHandle, mut p: Page, mut b: Browser, opts: ClickOptions = ClickOptions {})
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let _ = p.send(mut b, "DOM.scrollIntoViewIfNeeded", "{\"objectId\":${json_str(h.object_id)}}") catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => std.json.Value.Null,
+    }
+    let .Some(bx) = h.bounding_box(mut p, mut b) else {
+        fail Error.NotFound { message: "Node is either not clickable or not an Element" }
+    }
+    let cx: f64 = match opts.offset_x {
+        .Some(ox) => bx.x + ox,
+        .None => bx.x + bx.width / 2.0,
+    }
+    let cy: f64 = match opts.offset_y {
+        .Some(oy) => bx.y + oy,
+        .None => bx.y + bx.height / 2.0,
+    }
+    p.mouse_click_with(mut b, cx, cy, opts)?
+}
+
+/// Scrolls this element into view and hovers over its center (`elementHandle.hover`).
+pub fn ElementHandle.hover(h: ElementHandle, mut p: Page, mut b: Browser)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let _ = p.send(mut b, "DOM.scrollIntoViewIfNeeded", "{\"objectId\":${json_str(h.object_id)}}") catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => std.json.Value.Null,
+    }
+    let .Some(bx) = h.bounding_box(mut p, mut b) else {
+        fail Error.NotFound { message: "Node is either not clickable or not an Element" }
+    }
+    p.mouse_move(mut b, bx.x + bx.width / 2.0, bx.y + bx.height / 2.0)?
+}
+
+/// Returns true if this element is currently visible in the layout (`elementHandle.isVisible`).
+pub fn ElementHandle.is_visible(h: ElementHandle, mut p: Page, mut b: Browser) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let res: std.json.Value = h.evaluate(
+        mut p,
+        mut b,
+        "el => { const st = getComputedStyle(el); if (st.visibility === 'hidden' || st.display === 'none') return false; const r = el.getBoundingClientRect(); return r.width > 0 || r.height > 0; }",
+    )?
+    res.as_bool() ?? false
+}
+
+/// Selects matching `<option>` values on this `<select>` handle (`elementHandle.select`).
+pub fn ElementHandle.select(h: ElementHandle, mut p: Page, mut b: Browser, values: [str]) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let arr_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    arr_buf.push_byte('[')
+    for i in 0..values.len() {
+        if i > 0u64 { arr_buf.push_byte(',') }
+        arr_buf.push_str(json_str(values[i]))
+    }
+    arr_buf.push_byte(']')
+    let vals_json: str = arr_buf.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "bad utf8 in select at $at" },
+    }
+    let fn_js: str = "(el, vals) => { if (el.nodeName.toLowerCase() !== 'select') throw new Error('Element is not a <select> element.'); const opts = Array.from(el.options); el.value = undefined; for (const o of opts) { o.selected = vals.includes(o.value); if (o.selected && !el.multiple) break; } el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return opts.filter(o => o.selected).map(o => o.value); }"
+    let res: std.json.Value = h.evaluate(mut p, mut b, fn_js, [move vals_json])?
+    let out: Vec<str> = []
+    match res {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(s) {
+                    out.push(move s)
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Uploads files to this `<input type="file">` handle (`elementHandle.uploadFile`).
+pub fn ElementHandle.upload_file(h: ElementHandle, mut p: Page, mut b: Browser, files: [str])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    p.set_file_input_files(mut b, h.object_id, files)?
+}
+
+/// Converts a `RemoteObject` (`JSHandle`) into a JSON value (`jsHandle.jsonValue`).
+pub fn RemoteObject.json_value(r: RemoteObject, mut p: Page, mut b: Browser) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if r.object_id.is_empty() {
+        return r.value.clone()
+    }
+    let params: str = "{\"objectId\":${json_str(r.object_id)},\"functionDeclaration\":\"function() { return this; }\",\"returnByValue\":true}"
+    let res: std.json.Value = p.send(mut b, "Runtime.callFunctionOn", params)?
+    p.process_events(mut b)
+    if res.get_view("exceptionDetails") is .Some(ex) {
+        fail Error.Evaluation { message: format_exception_details(ex) }
+    }
+    if res.get_view("result") is .Some(obj) {
+        let val: std.json.Value = obj.get("value") catch { std.NotFound {} => std.json.Value.Null }
+        return val
+    }
+    std.json.Value.Null
+}
+
+/// Fetches a named property of a `RemoteObject` (`jsHandle.getProperty`).
+pub fn RemoteObject.get_property(r: RemoteObject, mut p: Page, mut b: Browser, name: str) -> RemoteObject
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let params: str = "{\"objectId\":${json_str(r.object_id)},\"functionDeclaration\":\"function(k) { return this[k]; }\",\"arguments\":[{\"value\":${json_str(name)}}],\"returnByValue\":false}"
+    let res: std.json.Value = p.send(mut b, "Runtime.callFunctionOn", params)?
+    p.process_events(mut b)
+    if res.get_view("exceptionDetails") is .Some(ex) {
+        fail Error.Evaluation { message: format_exception_details(ex) }
+    }
+    if res.get_view("result") is .Some(obj) {
+        let val: std.json.Value = obj.get("value") catch { std.NotFound {} => std.json.Value.Null }
+        return RemoteObject {
+            kind: val_str(obj, "type"),
+            subtype: val_str(obj, "subtype"),
+            object_id: val_str(obj, "objectId"),
+            description: val_str(obj, "description"),
+            value: move val,
+        }
+    }
+    RemoteObject { kind: "undefined", subtype: "", object_id: "", description: "", value: std.json.Value.Null }
+}
+
+/// Fetches all own enumerable properties of a `RemoteObject` (`jsHandle.getProperties`).
+pub fn RemoteObject.get_properties(r: RemoteObject, mut p: Page, mut b: Browser) -> Map<str, RemoteObject>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let props: std.json.Value = p.send(
+        mut b,
+        "Runtime.getProperties",
+        "{\"objectId\":${json_str(r.object_id)},\"ownProperties\":true}",
+    )?
+    p.process_events(mut b)
+    let out: Map<str, RemoteObject> = Map.new()
+    if props.get_view("result") is .Some(list) {
+        match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item: view std.json.Value = items[i]
+                    if val_bool(item, "enumerable", false) {
+                        let pname: str = val_str(item, "name")
+                        if item.get_view("value") is .Some(obj) {
+                            let val: std.json.Value = obj.get("value") catch { std.NotFound {} => std.json.Value.Null }
+                            out.insert(move pname, RemoteObject {
+                                kind: val_str(obj, "type"),
+                                subtype: val_str(obj, "subtype"),
+                                object_id: val_str(obj, "objectId"),
+                                description: val_str(obj, "description"),
+                                value: move val,
+                            })
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Converts a DOM node `RemoteObject` into an `ElementHandle` (`jsHandle.asElement`).
+pub fn RemoteObject.as_element(r: RemoteObject, session_id: str) -> Option<ElementHandle> {
+    if r.subtype == "node" && !r.object_id.is_empty() {
+        Option.Some(ElementHandle { session_id: session_id.clone(), object_id: r.object_id.clone() })
+    } else {
+        Option.None
+    }
+}
+
+/// Releases a `RemoteObject` handle (`jsHandle.dispose`).
+pub fn RemoteObject.dispose(r: RemoteObject, mut p: Page, mut b: Browser)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    p.release_object(mut b, r.object_id)?
+}
+
+/// Extracts element `objectId`s from a remote JS array object and releases the temporary array.
+pub fn extract_array_handles(
+    mut p: Page,
+    mut b: Browser,
+    arr_oid: str,
+) -> Vec<ElementHandle>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let props: std.json.Value = p.send(
+        mut b,
+        "Runtime.getProperties",
+        "{\"objectId\":${json_str(arr_oid)},\"ownProperties\":true}",
+    )?
+    let _ = try {
+        p.release_object(mut b, arr_oid)?
+        true
+    } catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => false,
+    }
+    let out: Vec<ElementHandle> = []
+    if props.get_view("result") is .Some(list) {
+        match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item: view std.json.Value = items[i]
+                    if val_bool(item, "enumerable", false) {
+                        if item.get_view("value") is .Some(val) {
+                            let oid: str = val_str(val, "objectId")
+                            if !oid.is_empty() {
+                                out.push(ElementHandle { session_id: p.session_id.clone(), object_id: move oid })
+                            }
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Computes an axis-aligned `BoundingBox` from an 8-element CDP quad `[x0,y0, x1,y1, x2,y2, x3,y3]`.
+pub fn quad_to_bounding_box(quad: std.json.Value) -> Option<BoundingBox> {
+    match quad {
+        .List { items } => {
+            if items.len() < 8u64 {
+                return Option.None
+            }
+            let x0: f64 = items[0].as_f64() ?? 0.0
+            let y0: f64 = items[1].as_f64() ?? 0.0
+            let min_x: f64 = x0
+            let max_x: f64 = x0
+            let min_y: f64 = y0
+            let max_y: f64 = y0
+            for idx in 1..4u64 {
+                let cx: f64 = items[idx * 2u64].as_f64() ?? 0.0
+                let cy: f64 = items[idx * 2u64 + 1u64].as_f64() ?? 0.0
+                if cx < min_x { min_x = cx }
+                if cx > max_x { max_x = cx }
+                if cy < min_y { min_y = cy }
+                if cy > max_y { max_y = cy }
+            }
+            let w: f64 = max_x - min_x
+            let h: f64 = max_y - min_y
+            if w <= 0.0 || h <= 0.0 {
+                return Option.None
+            }
+            Option.Some(BoundingBox { x: min_x, y: min_y, width: w, height: h })
+        },
+        _ => Option.None,
+    }
+}
+
+/// JS function declaration that queries a single element on `this` (CSS or `xpath/...`).
+pub fn selector_query_one_fn(selector: str) -> str {
+    if selector.starts_with("xpath/") {
+        let xp: str = selector[6..selector.len()].clone()
+        "function() { const r = document.evaluate(${json_str(xp)}, this, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null); return r.singleNodeValue; }\n//# sourceURL=pptr:evaluate\n"
+    } else {
+        "function() { return this.querySelector(${json_str(selector)}); }\n//# sourceURL=pptr:evaluate\n"
+    }
+}
+
+/// JS function declaration that queries all matching elements on `this` (CSS or `xpath/...`).
+pub fn selector_query_all_fn(selector: str) -> str {
+    if selector.starts_with("xpath/") {
+        let xp: str = selector[6..selector.len()].clone()
+        "function() { const r = document.evaluate(${json_str(xp)}, this, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); const a = []; for (let i = 0; i < r.snapshotLength; i++) a.push(r.snapshotItem(i)); return a; }\n//# sourceURL=pptr:evaluate\n"
+    } else {
+        "function() { return Array.from(this.querySelectorAll(${json_str(selector)})); }\n//# sourceURL=pptr:evaluate\n"
+    }
+}

@@ -1,0 +1,331 @@
+namespace bloodwire
+
+priv struct RawAxNode {
+    node_id: str,
+    ignored: bool,
+    role: str,
+    name: str,
+    value: str,
+    description: str,
+    url: str,
+    haspopup: str,
+    checked: str,
+    level: i64,
+    focused: bool,
+    focusable: bool,
+    readonly: bool,
+    disabled: bool,
+    selected: bool,
+    expanded: Option<bool>,
+    multiline: bool,
+    child_ids: Vec<str>,
+}
+
+/// Captures the current state of the accessibility tree (`page.accessibility.snapshot`).
+pub fn Page.accessibility_snapshot(
+    mut p: Page,
+    mut b: Browser,
+    interesting_only: bool = true,
+) -> Option<AxNode>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let res: std.json.Value = p.send(mut b, "Accessibility.getFullAXTree")?
+    p.process_events(mut b)
+    let .Some(nodes_val) = res.get_view("nodes") else { return Option.None }
+    let nodes: Vec<RawAxNode> = []
+    let index_by_id: Map<str, u64> = Map.new()
+
+    match nodes_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let raw: RawAxNode = parse_raw_ax_node(items[i])
+                if !raw.node_id.is_empty() {
+                    index_by_id.insert(raw.node_id.clone(), nodes.len())
+                    nodes.push(move raw)
+                }
+            }
+        },
+        _ => return Option.None,
+    }
+    if nodes.is_empty() {
+        return Option.None
+    }
+
+    let built: Vec<AxNode> = serialize_ax_subtree(nodes, index_by_id, 0u64, interesting_only, false)
+    if built.is_empty() {
+        Option.None
+    } else {
+        Option.Some(built[0].clone())
+    }
+}
+
+priv fn parse_raw_ax_node(v: std.json.Value) -> RawAxNode {
+    let node_id: str = val_str(v, "nodeId")
+    let ignored: bool = val_bool(v, "ignored", false)
+    let raw_role: str = ax_prop_str(v, "role")
+    let role: str = if raw_role == "MenuListOption" { "option" } else { move raw_role }
+    let name: str = ax_prop_str(v, "name")
+    let value: str = ax_prop_str(v, "value")
+    let description: str = ax_prop_str(v, "description")
+
+    let url: str = ""
+    let haspopup: str = ""
+    let checked: str = ""
+    let level: i64 = 0i64
+    let focused: bool = false
+    let focusable: bool = false
+    let readonly: bool = false
+    let disabled: bool = false
+    let selected: bool = false
+    let expanded: Option<bool> = Option.None
+    let multiline: bool = false
+
+    if v.get_view("properties") is .Some(props_val) {
+        match props_val {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let prop: view std.json.Value = items[i]
+                    let pname: str = val_str(prop, "name")
+                    if prop.get_view("value") is .Some(pval) {
+                        match pname {
+                            "focused" => {
+                                focusable = true
+                                focused = val_bool(pval, "value", false)
+                            },
+                            "focusable" => {
+                                if val_bool(pval, "value", false) { focusable = true }
+                            },
+                            "readonly" => {
+                                readonly = val_bool(pval, "value", false)
+                            },
+                            "disabled" => {
+                                disabled = val_bool(pval, "value", false)
+                            },
+                            "selected" => {
+                                selected = val_bool(pval, "value", false)
+                            },
+                            "expanded" => {
+                                expanded = Option.Some(val_bool(pval, "value", false))
+                            },
+                            "multiline" => {
+                                multiline = val_bool(pval, "value", false)
+                            },
+                            "level" => {
+                                level = val_i64(pval, "value", 0i64)
+                            },
+                            "url" => {
+                                url = val_str(pval, "value")
+                            },
+                            "hasPopup" => {
+                                let hp: str = val_str(pval, "value")
+                                if hp != "false" {
+                                    haspopup = move hp
+                                }
+                            },
+                            "checked" => {
+                                let cs: str = val_str(pval, "value")
+                                if !cs.is_empty() && cs != "false" {
+                                    checked = move cs
+                                } else if val_bool(pval, "value", false) {
+                                    checked = "true"
+                                }
+                            },
+                            _ => (),
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    let child_ids: Vec<str> = []
+    if v.get_view("childIds") is .Some(cval) {
+        match cval {
+            .List { items } => {
+                for i in 0..items.len() {
+                    if items[i].as_str() is .Some(cid) {
+                        child_ids.push(move cid)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    RawAxNode {
+        node_id: move node_id,
+        ignored,
+        role: move role,
+        name: move name,
+        value: move value,
+        description: move description,
+        url: move url,
+        haspopup: move haspopup,
+        checked: move checked,
+        level,
+        focused,
+        focusable,
+        readonly,
+        disabled,
+        selected,
+        expanded,
+        multiline,
+        child_ids: move child_ids,
+    }
+}
+
+priv fn ax_prop_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(obj) {
+        if obj.get_view("value") is .Some(val) {
+            if val.as_str() is .Some(s) {
+                return s
+            }
+            if val.as_i64() is .Some(n) {
+                return "$n"
+            }
+            if val.as_f64() is .Some(f) {
+                return "$f"
+            }
+        }
+    }
+    ""
+}
+
+priv fn is_ax_control(role: str) -> bool {
+    match role {
+        "button" | "checkbox" | "ColorWell" | "combobox" | "DisclosureTriangle"
+        | "listbox" | "menu" | "menubar" | "menuitem" | "menuitemcheckbox"
+        | "menuitemradio" | "radio" | "scrollbar" | "searchbox" | "slider"
+        | "spinbutton" | "switch" | "tab" | "textbox" | "tree" | "treeitem" => true,
+        _ => false,
+    }
+}
+
+priv fn is_ax_plain_text_field(role: str) -> bool {
+    role == "textbox" || role == "searchbox"
+}
+
+priv fn is_ax_text_only(role: str) -> bool {
+    role == "StaticText" || role == "InlineTextBox" || role == "LineBreak" || role == "text"
+}
+
+priv fn has_only_text_descendants(
+    nodes: [RawAxNode],
+    index_by_id: Map<str, u64>,
+    idx: u64,
+) -> bool {
+    let n: view RawAxNode = nodes[idx]
+    for i in 0..n.child_ids.len() {
+        if index_by_id.lookup(n.child_ids[i]) is .Some(cidx) {
+            let ch: view RawAxNode = nodes[cidx]
+            if !is_ax_text_only(ch.role) {
+                if ch.ignored || ch.role == "generic" || ch.role == "none" {
+                    if !has_only_text_descendants(nodes, index_by_id, cidx) {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn is_ax_interesting(n: RawAxNode, inside_control: bool) -> bool {
+    if n.role == "RootWebArea" {
+        return true
+    }
+    if n.ignored {
+        return false
+    }
+    if n.role == "generic" || n.role == "none" || n.role == "paragraph"
+        || n.role == "InlineTextBox" || n.role == "MenuListPopup" || n.role == "LineBreak"
+    {
+        return false
+    }
+    if is_ax_control(n.role) || n.focusable {
+        return true
+    }
+    if n.role == "StaticText" {
+        if inside_control {
+            return false
+        }
+        return !n.name.trim().is_empty()
+    }
+    match n.role {
+        "heading" | "link" | "img" | "image" | "option" | "listitem" | "list"
+        | "table" | "row" | "cell" | "columnheader" | "rowheader"
+        | "banner" | "navigation" | "main" | "complementary" | "contentinfo"
+        | "form" | "search" | "region" | "article" | "dialog" | "alert"
+        | "alertdialog" | "status" | "progressbar" | "separator" | "meter"
+        | "figure" | "math" | "blockquote" => true,
+        _ => false,
+    }
+}
+
+priv fn serialize_ax_subtree(
+    nodes: [RawAxNode],
+    index_by_id: Map<str, u64>,
+    idx: u64,
+    interesting_only: bool,
+    inside_control: bool,
+) -> Vec<AxNode> {
+    let n: view RawAxNode = nodes[idx]
+    let keep: bool = if interesting_only {
+        is_ax_interesting(n, inside_control)
+    } else {
+        !n.ignored
+    }
+    let child_inside_control: bool = inside_control || is_ax_control(n.role)
+
+    let skip_children: bool = interesting_only && (
+        is_ax_plain_text_field(n.role)
+        || is_ax_text_only(n.role)
+        || ((n.role == "heading" || n.role == "link" || n.role == "button" || n.role == "option")
+            && has_only_text_descendants(nodes, index_by_id, idx))
+    )
+
+    let children: Vec<AxNode> = []
+    if !skip_children {
+        for i in 0..n.child_ids.len() {
+            if index_by_id.lookup(n.child_ids[i]) is .Some(cidx) {
+                let sub: Vec<AxNode> = serialize_ax_subtree(
+                    nodes,
+                    index_by_id,
+                    cidx,
+                    interesting_only,
+                    child_inside_control,
+                )
+                for c in move sub {
+                    children.push(move c)
+                }
+            }
+        }
+    }
+
+    if !keep {
+        return children
+    }
+
+    let node: AxNode = AxNode {
+        role: n.role.clone(),
+        name: n.name.clone(),
+        value: n.value.clone(),
+        description: n.description.clone(),
+        url: n.url.clone(),
+        haspopup: n.haspopup.clone(),
+        checked: n.checked.clone(),
+        level: n.level,
+        focused: n.focused,
+        readonly: n.readonly,
+        disabled: n.disabled,
+        selected: n.selected,
+        expanded: n.expanded,
+        multiline: n.multiline,
+        children: move children,
+    }
+    [move node]
+}

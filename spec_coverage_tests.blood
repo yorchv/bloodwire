@@ -1,0 +1,112 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/coverage.test.ts
+
+test "upstream coverage: JSCoverage simple, sourceURL, multiple, block vs function, unused, debugger, resetOnNavigation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            // simple.html -> exact ranges [{0, 17}, {35, 61}]
+            p.start_js_coverage(mut b)?
+            let _ = p.goto(mut b, "$prefix/jscoverage/simple.html")?
+            let cov1: Vec<CoverageEntry> = p.stop_js_coverage(mut b)?
+            assert cov1.len() == 1u64
+            assert cov1[0].url.contains("/jscoverage/simple.html")
+            assert cov1[0].ranges.len() == 2u64
+            assert cov1[0].ranges[0] == CoverageRange { start: 0u64, end: 17u64 }
+            assert cov1[0].ranges[1] == CoverageRange { start: 35u64, end: 61u64 }
+
+            // sourceURL
+            p.start_js_coverage(mut b)?
+            let _ = p.goto(mut b, "$prefix/jscoverage/sourceurl.html")?
+            let cov2: Vec<CoverageEntry> = p.stop_js_coverage(mut b)?
+            assert cov2.len() == 1u64
+            assert cov2[0].url == "nicename.js"
+
+            // multiple scripts
+            p.start_js_coverage(mut b)?
+            let _ = p.goto(mut b, "$prefix/jscoverage/multiple.html")?
+            let cov3: Vec<CoverageEntry> = p.stop_js_coverage(mut b)?
+            assert cov3.len() == 2u64
+
+            // block coverage vs function coverage on ranges.html
+            p.start_js_coverage(mut b, JsCoverageOptions { use_block_coverage: true })?
+            let _ = p.goto(mut b, "$prefix/jscoverage/ranges.html")?
+            let cov_blk: Vec<CoverageEntry> = p.stop_js_coverage(mut b)?
+            assert cov_blk.len() == 1u64 && cov_blk[0].ranges.len() == 2u64
+            let r_blk: CoverageRange = cov_blk[0].ranges[1]
+            let blk_slice: str = cov_blk[0].text[r_blk.start..r_blk.end].clone()
+            assert blk_slice == "console.log('used!');if(true===false)"
+
+            p.start_js_coverage(mut b, JsCoverageOptions { use_block_coverage: false })?
+            let _ = p.goto(mut b, "$prefix/jscoverage/ranges.html")?
+            let cov_fn: Vec<CoverageEntry> = p.stop_js_coverage(mut b)?
+            assert cov_fn.len() == 1u64 && cov_fn[0].ranges.len() == 2u64
+            let r_fn: CoverageRange = cov_fn[0].ranges[1]
+            let fn_slice: str = cov_fn[0].text[r_fn.start..r_fn.end].clone()
+            assert fn_slice == "console.log('used!');if(true===false)console.log('unused!');"
+
+            // unused script reported with 0 ranges
+            p.start_js_coverage(mut b)?
+            let _ = p.goto(mut b, "$prefix/jscoverage/unused.html")?
+            let cov_un: Vec<CoverageEntry> = p.stop_js_coverage(mut b)?
+            assert cov_un.len() == 1u64 && cov_un[0].url.contains("unused.html") && cov_un[0].ranges.is_empty()
+
+            // debugger statement must not hang
+            p.start_js_coverage(mut b)?
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            let _ = p.evaluate(mut b, "(() => { debugger; return 1; })()")?
+            let _ = p.stop_js_coverage(mut b)?
+
+            // resetOnNavigation (default true) clears prior navigation's scripts
+            p.start_js_coverage(mut b)?
+            let _ = p.goto(mut b, "$prefix/jscoverage/multiple.html")?
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            let cov_rst: Vec<CoverageEntry> = p.stop_js_coverage(mut b)?
+            assert cov_rst.is_empty()
+        }?
+    }
+}
+
+test "upstream coverage: CSSCoverage simple, sourceURL, multiple, unused, media" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            // simple.html -> exact used rule 'div { color: green; }'
+            p.start_css_coverage(mut b)?
+            let _ = p.goto(mut b, "$prefix/csscoverage/simple.html")?
+            let css1: Vec<CoverageEntry> = p.stop_css_coverage(mut b)?
+            assert css1.len() == 1u64
+            assert css1[0].url.contains("/csscoverage/simple.html")
+            assert css1[0].ranges.len() == 1u64
+            let cr: CoverageRange = css1[0].ranges[0]
+            assert css1[0].text[cr.start..cr.end] == "div { color: green; }"
+
+            // sourceURL
+            p.start_css_coverage(mut b)?
+            let _ = p.goto(mut b, "$prefix/csscoverage/sourceurl.html")?
+            let css2: Vec<CoverageEntry> = p.stop_css_coverage(mut b)?
+            assert css2.len() == 1u64 && css2[0].url == "nicename.css"
+
+            // multiple stylesheets
+            p.start_css_coverage(mut b)?
+            let _ = p.goto(mut b, "$prefix/csscoverage/multiple.html")?
+            let css3: Vec<CoverageEntry> = p.stop_css_coverage(mut b)?
+            assert css3.len() == 2u64
+
+            // unused stylesheet
+            p.start_css_coverage(mut b)?
+            let _ = p.goto(mut b, "$prefix/csscoverage/unused.html")?
+            let css4: Vec<CoverageEntry> = p.stop_css_coverage(mut b)?
+            assert css4.len() == 1u64 && css4[0].url == "unused.css" && css4[0].ranges.is_empty()
+
+            // media queries -> exact upstream ranges [{8, 15}, {17, 38}]
+            p.start_css_coverage(mut b)?
+            let _ = p.goto(mut b, "$prefix/csscoverage/media.html")?
+            let css5: Vec<CoverageEntry> = p.stop_css_coverage(mut b)?
+            assert css5.len() == 1u64 && css5[0].ranges.len() == 2u64
+            assert css5[0].ranges[0] == CoverageRange { start: 8u64, end: 15u64 }
+            assert css5[0].ranges[1] == CoverageRange { start: 17u64, end: 38u64 }
+            let mr: CoverageRange = css5[0].ranges[1]
+            assert css5[0].text[mr.start..mr.end] == "div { color: green; }"
+        }?
+    }
+}

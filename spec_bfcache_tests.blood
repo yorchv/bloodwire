@@ -1,0 +1,31 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/cdp/bfcache.test.ts
+
+priv fn bfcache_ping(args: Vec<std.json.Value>) -> std.Result<std.json.Value, str> {
+    let msg: str = if args.len() > 0u64 { args[0].as_str() ?? "" } else { "" }
+    std.Result.Ok(std.json.Value.parse(json_str("pong:$msg")) catch { std.json.Bad { .. } => std.json.Value.Null })
+}
+
+test "upstream bfcache: go_back restores BFCached page and exposed functions keep working" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            p.expose_function(mut b, "ping", bfcache_ping)?
+            let _ = p.goto(mut b, "$prefix/cached/bfcache/index.html")?
+            assert (p.evaluate(mut b, "window.ping('1')")?.as_str() ?? "") == "pong:1"
+
+            // Navigate forward via clicking <a>
+            p.locator("a").click(mut p, mut b)?
+            p.wait_for_navigation(mut b, WaitUntil.Load, 5_000u64)?
+            assert p.url().contains("target.html")
+            assert (p.evaluate(mut b, "window.ping('2')")?.as_str() ?? "") == "pong:2"
+
+            // Go back -> restores BFCached page
+            let _ = p.go_back(mut b)?
+            assert p.url().contains("index.html")
+            assert (p.evaluate(mut b, "window.ping('3')")?.as_str() ?? "") == "pong:3"
+            assert (p.evaluate(mut b, "document.body.innerText")?.as_str() ?? "") == "BFCachednext"
+            p.remove_exposed_function(mut b, "ping")?
+        }?
+    }
+}

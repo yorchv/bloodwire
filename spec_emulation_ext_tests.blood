@@ -1,0 +1,64 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/{emulation,idle_override}.test.ts
+
+test "upstream emulation ext: networkConditions, cpuThrottling, visionDeficiency, idleState, focusedPage" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            // emulateNetworkConditions: offline blocks navigation, None restores it
+            p.emulate_network_conditions(mut b, Option.Some(NetworkConditions { offline: true }))?
+            let offline_failed: bool = try {
+                let _ = p.goto(mut b, "$prefix/empty.html")?
+                false
+            } catch {
+                Error.Navigation { message } => message.contains("ERR_INTERNET_DISCONNECTED"),
+                err => fail err,
+            }
+            assert offline_failed
+            p.emulate_network_conditions(mut b, Option.None)?
+            let .Some(ok_resp) = p.goto(mut b, "$prefix/empty.html")? else {
+                fail Error.NotFound { message: "expected 200 response" }
+            }
+            assert ok_resp.status == 200i64
+
+            // Fast 3G & Slow 3G update navigator.connection.effectiveType
+            assert (p.evaluate(mut b, "window.navigator.connection.effectiveType")?.as_str() ?? "") == "4g"
+            p.emulate_network_conditions(mut b, Option.Some(NetworkConditions.fast_3g()))?
+            assert (p.evaluate(mut b, "window.navigator.connection.effectiveType")?.as_str() ?? "") == "3g"
+            p.emulate_network_conditions(mut b, Option.Some(NetworkConditions.slow_3g()))?
+            assert (p.evaluate(mut b, "window.navigator.connection.effectiveType")?.as_str() ?? "") == "2g"
+            p.emulate_network_conditions(mut b, Option.None)?
+
+            // emulateCPUThrottling
+            p.emulate_cpu_throttling(mut b, Option.Some(10.0))?
+            p.emulate_cpu_throttling(mut b, Option.None)?
+
+            // emulateVisionDeficiency valid kinds + invalid kind rejected
+            p.emulate_vision_deficiency(mut b, "achromatopsia")?
+            p.emulate_vision_deficiency(mut b, "blurredVision")?
+            p.emulate_vision_deficiency(mut b, "none")?
+            let bad_vision: bool = try {
+                p.emulate_vision_deficiency(mut b, "invalid")?
+                false
+            } catch {
+                Error.Protocol { .. } => true,
+                err => fail err,
+            }
+            assert bad_vision
+
+            // emulateFocusedPage
+            p.emulate_focused_page(mut b, true)?
+            assert (p.evaluate(mut b, "document.hasFocus()")?.as_bool() ?? false)
+            p.emulate_focused_page(mut b, false)?
+
+            // emulateIdleState with idle-detector.html
+            b.override_permissions("$prefix/idle-detector.html", ["idle-detection"], p.context_id)?
+            let _ = p.goto(mut b, "$prefix/idle-detector.html")?
+            p.emulate_idle_state(mut b, Option.Some(IdleState { is_user_active: false, is_screen_unlocked: false }))?
+            assert (p.eval_selector(mut b, "#state", "el => el.innerText")?.as_str() ?? "") == "Idle state: idle, locked."
+            p.emulate_idle_state(mut b, Option.Some(IdleState { is_user_active: true, is_screen_unlocked: true }))?
+            assert (p.eval_selector(mut b, "#state", "el => el.innerText")?.as_str() ?? "") == "Idle state: active, unlocked."
+            p.emulate_idle_state(mut b, Option.None)?
+        }?
+    }
+}

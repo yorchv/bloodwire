@@ -1,0 +1,171 @@
+namespace bloodwire
+
+/// Finds a Chrome / Chromium executable via `BROWSER` env var or standard system paths.
+pub fn find_executable() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if std.sys.Env.var("BROWSER") is .Some(env_path) {
+        if !env_path.is_empty() {
+            return env_path
+        }
+    }
+    let candidates: Vec<str> = [
+        "/usr/bin/chromium-headless-shell",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/google-chrome",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ]
+    for path in candidates {
+        if (std.sys.Fs.exists(path) ?? false) {
+            return path.clone()
+        }
+    }
+    fail Error.Launch { message: "No Chrome/Chromium executable found; set BROWSER or LaunchOptions.executable_path" }
+}
+
+/// Extracts `ws://...` from Chromium's stderr (`DevTools listening on ws://...`).
+pub fn parse_ws_url(stderr_text: str) -> Option<str> {
+    let marker: str = "DevTools listening on "
+    let pos: u64 = stderr_text.find(marker) catch {
+        std.NotFound {} => return Option.None,
+    }
+    let start: u64 = pos + marker.len()
+    let rest: str = stderr_text[start..stderr_text.len()]
+    // Wait until we see a newline so the URL is complete.
+    let end: u64 = rest.find("\n") catch {
+        std.NotFound {} => return Option.None,
+    }
+    let url: str = rest[0..end].trim()
+    if url.starts_with("ws://") || url.starts_with("wss://") {
+        Option.Some(move url)
+    } else {
+        Option.None
+    }
+}
+
+/// Launches Chromium and connects to its DevTools WebSocket endpoint.
+pub fn launch(opts: LaunchOptions = LaunchOptions {}) -> Browser
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let exe: str = if opts.executable_path.is_empty() {
+        find_executable()?
+    } else {
+        opts.executable_path.clone()
+    }
+
+    let cmd: std.sys.Command = std.sys.command(exe)
+    let is_headless_shell: bool = exe.contains("headless-shell")
+    if opts.headless && !is_headless_shell {
+        std.sys.arg(mut cmd, "--headless=new")
+    }
+    std.sys.arg(mut cmd, "--remote-debugging-port=0")
+    std.sys.arg(mut cmd, "--allow-pre-commit-input")
+    std.sys.arg(mut cmd, "--no-first-run")
+    std.sys.arg(mut cmd, "--no-default-browser-check")
+    std.sys.arg(mut cmd, "--disable-background-networking")
+    std.sys.arg(mut cmd, "--disable-breakpad")
+    std.sys.arg(mut cmd, "--disable-crash-reporter")
+    std.sys.arg(mut cmd, "--disable-default-apps")
+    std.sys.arg(mut cmd, "--disable-extensions")
+    std.sys.arg(mut cmd, "--disable-sync")
+    std.sys.arg(mut cmd, "--disable-translate")
+    std.sys.arg(mut cmd, "--metrics-recording-only")
+    std.sys.arg(mut cmd, "--mute-audio")
+    std.sys.arg(mut cmd, "--hide-scrollbars")
+    std.sys.arg(mut cmd, "--disable-background-timer-throttling")
+    std.sys.arg(mut cmd, "--disable-backgrounding-occluded-windows")
+    std.sys.arg(mut cmd, "--disable-renderer-backgrounding")
+    std.sys.arg(mut cmd, "--disable-ipc-flooding-protection")
+    std.sys.arg(mut cmd, "--disable-component-update")
+    std.sys.arg(mut cmd, "--disable-domain-reliability")
+    std.sys.arg(mut cmd, "--disable-client-side-phishing-detection")
+    std.sys.arg(mut cmd, "--disable-hang-monitor")
+    std.sys.arg(mut cmd, "--disable-popup-blocking")
+    std.sys.arg(mut cmd, "--disable-prompt-on-repost")
+    std.sys.arg(mut cmd, "--disable-features=Translate,AcceptCHFrame,MediaRouter,OptimizationHints,CalculateNativeWinOcclusion,ProcessPerSiteUpToMainFrameThreshold,IsolateSandboxedIframes")
+    std.sys.arg(mut cmd, "--password-store=basic")
+    std.sys.arg(mut cmd, "--use-mock-keychain")
+    std.sys.arg(mut cmd, "--no-service-autorun")
+    let user_dir: str = if !opts.user_data_dir.is_empty() {
+        opts.user_data_dir.clone()
+    } else {
+        let nonce: u64 = std.sys.Clock.now()
+        let rbytes: Vec<u8> = std.sys.Random.bytes(8u64) catch {
+            e => fail Error.Io { message: "generating user data dir nonce: ${std.text.show(e)}" },
+        }
+        let rhex: str = std.enc.hex_str(rbytes.view_of())
+        let dir: str = "/tmp/bloodwire-$nonce-$rhex"
+        std.sys.Fs.make_dir_all(dir) catch {
+            e => fail Error.Io { message: "creating user data dir $dir: ${std.text.show(e)}" },
+        }
+        dir
+    }
+    std.sys.arg(mut cmd, "--user-data-dir=$user_dir")
+    for a in opts.args {
+        std.sys.arg(mut cmd, a)
+    }
+
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => fail Error.Launch { message: "failed to spawn $exe: ${std.text.show(e)}" },
+    }
+    // Close child stdin immediately; Chromium doesn't read it.
+    child.close_stdin()
+
+    let deadline: u64 = deadline_from_ms(opts.timeout_ms)
+    let stderr_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ws_url: str = loop {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            child.abort()
+            let tail: str = stderr_buf.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
+            fail Error.Timeout { what: "waiting for DevTools listening URL (stderr: $tail)" }
+        }
+        let rem_ns: u64 = deadline - now
+        let step_ns: u64 = std.num.min(rem_ns, 200_000_000u64)
+        chunk.clear()
+        let n: u64 = child.read_stderr_within(mut chunk, step_ns) catch {
+            e => {
+                if e.kind is .TimedOut || e.kind is .WouldBlock {
+                    0u64
+                } else {
+                    child.abort()
+                    fail Error.Launch { message: "reading Chromium stderr failed: ${std.text.show(e)}" }
+                }
+            },
+        }
+        if n > 0u64 {
+            stderr_buf.push_bytes(chunk.view_of())
+            let text: str = stderr_buf.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
+            if parse_ws_url(text) is .Some(found) {
+                break found
+            }
+        } else {
+            let exited: Option<std.sys.Exit> = child.try_wait() catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            if exited is .Some(ex) {
+                let tail: str = stderr_buf.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
+                child.abort()
+                fail Error.Launch { message: "Chromium exited early (${std.text.show(ex)}): $tail" }
+            }
+        }
+    }
+
+    let rem_ms: u64 = {
+        let now: u64 = std.sys.Clock.now()
+        if now < deadline { (deadline - now) / 1_000_000u64 + 1u64 } else { 5_000u64 }
+    }
+    let conn: CdpConnection = CdpConnection.connect(ws_url, rem_ms) catch {
+        err => {
+            child.abort()
+            fail err
+        },
+    }
+
+    Browser {
+        conn: move conn,
+        child: Option.Some(move child),
+    }
+}

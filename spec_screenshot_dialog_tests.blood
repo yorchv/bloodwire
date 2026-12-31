@@ -1,0 +1,90 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/{screenshot,dialog}.test.ts
+
+test "upstream screenshot: viewport 500x500, clip rect 150x100, offscreen clip 100x100, odd clip 11x11" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            p.set_viewport(mut b, 500i64, 500i64, 1.0)?
+            let _ = p.goto(mut b, "$prefix/grid.html")?
+
+            let s1: str = p.screenshot(mut b)?
+            let (w1, h1) = png_dimensions(s1)?
+            assert w1 == 500u64 && h1 == 500u64
+
+            let s2: str = p.screenshot(mut b, ScreenshotOptions {
+                clip: Option.Some(Clip { x: 50.0, y: 100.0, width: 150.0, height: 100.0 }),
+            })?
+            let (w2, h2) = png_dimensions(s2)?
+            assert w2 == 150u64 && h2 == 100u64
+
+            // Offscreen clip bigger than viewport (50x50 viewport, 100x100 clip)
+            p.set_viewport(mut b, 50i64, 50i64, 1.0)?
+            let s3: str = p.screenshot(mut b, ScreenshotOptions {
+                clip: Option.Some(Clip { x: 25.0, y: 25.0, width: 100.0, height: 100.0 }),
+            })?
+            let (w3, h3) = png_dimensions(s3)?
+            assert w3 == 100u64 && h3 == 100u64
+
+            // Odd clip size (11x11)
+            p.set_content(mut b, "<div style='width:11px;height:11px;background:red'></div>")?
+            let s4: str = p.screenshot(mut b, ScreenshotOptions {
+                clip: Option.Some(Clip { x: 0.0, y: 0.0, width: 11.0, height: 11.0 }),
+            })?
+            let (w4, h4) = png_dimensions(s4)?
+            assert w4 == 11u64 && h4 == 11u64
+        }?
+    }
+}
+
+test "upstream screenshot: fullPage and ElementHandle.screenshot with border+padding" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            p.set_viewport(mut b, 500i64, 500i64, 1.0)?
+            let _ = p.goto(mut b, "$prefix/grid.html")?
+            let fp: str = p.screenshot(mut b, ScreenshotOptions { full_page: true })?
+            let (fw, fh) = png_dimensions(fp)?
+            assert fw >= 500u64 && fh > 500u64
+
+            p.set_content(mut b, "<!doctype html><style>div{border:2px solid blue;padding:4px;background:green;width:50px;height:50px;}</style><div></div>")?
+            let .Some(el) = p.query_selector(mut b, "div")? else { fail Error.NotFound { message: "expected div" } }
+            let es: str = el.screenshot(mut p, mut b)?
+            let (ew, eh) = png_dimensions(es)?
+            assert ew == 62u64 && eh == 62u64
+        }?
+    }
+}
+
+test "upstream dialog: alert fires with type, message, defaultValue" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            p.set_dialog_policy(mut b, DialogPolicy.Accept {})
+            let _ = p.evaluate(mut b, "alert('yo')", 5_000u64)?
+            p.process_events(mut b)
+            assert p.dialogs.len() == 1u64
+            assert p.dialogs[0].kind == "alert"
+            assert p.dialogs[0].message == "yo"
+            assert p.dialogs[0].default_value == ""
+        }?
+    }
+}
+
+test "upstream dialog: accept prompt with answer and dismiss prompt returning null" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            p.set_dialog_policy(mut b, DialogPolicy.Accept { prompt_text: "answer!" })
+            let ans: str = p.evaluate(mut b, "prompt('question?', 'yes.')", 5_000u64)?.as_str() ?? ""
+            p.process_events(mut b)
+            assert ans == "answer!"
+            assert p.dialogs.len() == 1u64
+            assert p.dialogs[0].kind == "prompt"
+            assert p.dialogs[0].message == "question?"
+            assert p.dialogs[0].default_value == "yes."
+
+            p.clear_events()
+            p.set_dialog_policy(mut b, DialogPolicy.Dismiss)
+            let dismissed: std.json.Value = p.evaluate(mut b, "prompt('question?')", 5_000u64)?
+            assert dismissed is .Null
+        }?
+    }
+}

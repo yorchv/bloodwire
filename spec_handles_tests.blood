@@ -1,0 +1,81 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/{elementhandle,jshandle}.test.ts
+
+test "upstream handles: JSHandle getProperty, getProperties, jsonValue, asElement" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            let h: RemoteObject = p.evaluate_handle(mut b, "({ one: 1, two: 2, three: 3 })")?
+            let two: RemoteObject = h.get_property(mut p, mut b, "two")?
+            assert (two.json_value(mut p, mut b)?.as_i64() ?? 0i64) == 2i64
+
+            let props: Map<str, RemoteObject> = h.get_properties(mut p, mut b)?
+            assert props.len() == 3u64
+            let .Some(three) = props.get_view("three") else { fail Error.NotFound { message: "expected prop three" } }
+            assert (three.json_value(mut p, mut b)?.as_i64() ?? 0i64) == 3i64
+
+            let obj_val: std.json.Value = h.json_value(mut p, mut b)?
+            assert val_i64(obj_val, "one", 0i64) == 1i64
+            two.dispose(mut p, mut b)?
+            h.dispose(mut p, mut b)?
+
+            // Primitive handle jsonValue
+            let prim: RemoteObject = p.evaluate_handle(mut b, "'foo'")?
+            assert (prim.json_value(mut p, mut b)?.as_str() ?? "") == "foo"
+
+            // asElement returns Some for DOM node, None for plain object
+            p.set_content(mut b, "<div id='a'>hi</div>")?
+            let el_obj: RemoteObject = p.evaluate_handle(mut b, "document.querySelector('#a')")?
+            let .Some(el) = el_obj.as_element(p.session_id) else { fail Error.NotFound { message: "expected ElementHandle" } }
+            assert (el.evaluate(mut p, mut b, "e => e.id")?.as_str() ?? "") == "a"
+            el.dispose(mut p, mut b)?
+        }?
+    }
+}
+
+test "upstream handles: ElementHandle boundingBox, click, hover, isVisible, select, uploadFile" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            p.set_viewport(mut b, 500i64, 500i64, 1.0)?
+            let _ = p.goto(mut b, "$prefix/grid.html")?
+            let .Some(box13) = p.query_selector(mut b, ".box:nth-of-type(13)")? else { fail Error.NotFound { message: "no box 13" } }
+            let .Some(bb) = box13.bounding_box(mut p, mut b) else { fail Error.NotFound { message: "no bb" } }
+            assert bb.x == 100.0 && bb.y == 50.0 && bb.width == 50.0 && bb.height == 50.0
+            assert box13.is_visible(mut p, mut b)?
+            box13.dispose(mut p, mut b)?
+
+            // Hidden element returns None boundingBox and false isVisible
+            p.set_content(mut b, "<div style='display:none'>hi</div>")?
+            let .Some(hid) = p.query_selector(mut b, "div")? else { fail Error.NotFound { message: "no hidden div" } }
+            assert hid.bounding_box(mut p, mut b).is_none()
+            assert !hid.is_visible(mut p, mut b)?
+            hid.dispose(mut p, mut b)?
+
+            // ElementHandle.click + hover
+            let _ = p.goto(mut b, "$prefix/input/button.html")?
+            let .Some(btn) = p.query_selector(mut b, "button")? else { fail Error.NotFound { message: "no button" } }
+            btn.hover(mut p, mut b)?
+            btn.click(mut p, mut b)?
+            assert (p.evaluate(mut b, "globalThis.result")?.as_str() ?? "") == "Clicked"
+            btn.dispose(mut p, mut b)?
+
+            // ElementHandle.select
+            let _ = p.goto(mut b, "$prefix/input/select.html")?
+            let .Some(sel) = p.query_selector(mut b, "select")? else { fail Error.NotFound { message: "no select" } }
+            let chosen: Vec<str> = sel.select(mut p, mut b, ["green"])?
+            assert chosen.len() == 1u64 && chosen[0] == "green"
+            sel.dispose(mut p, mut b)?
+
+            // ElementHandle.upload_file
+            p.set_content(mut b, "<input type='file' id='f'/>")?
+            let .Some(inp) = p.query_selector(mut b, "#f")? else { fail Error.NotFound { message: "no file input" } }
+            let pwd: str = std.sys.Env.var("PWD") ?? ""
+            let rel_up: str = "testdata/file-to-upload.txt"
+            let up_path: str = if !pwd.is_empty() { "$pwd/$rel_up" } else { move rel_up }
+            inp.upload_file(mut p, mut b, [up_path])?
+            let fname: str = p.evaluate(mut b, "document.getElementById('f').files[0].name")?.as_str() ?? ""
+            assert fname == "file-to-upload.txt"
+            inp.dispose(mut p, mut b)?
+        }?
+    }
+}

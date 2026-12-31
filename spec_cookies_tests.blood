@@ -1,0 +1,87 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/cookies.test.ts
+
+test "upstream cookies: pristine context has no cookies; document.cookie round-trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            assert p.cookies(mut b)?.is_empty()
+            let _ = p.evaluate(mut b, "document.cookie = 'username=John Doe'")?
+            let cks: Vec<Cookie> = p.cookies(mut b)?
+            assert cks.len() == 1u64
+            assert cks[0].name == "username"
+            assert cks[0].value == "John Doe"
+            assert cks[0].domain == "localhost"
+            assert cks[0].path == "/"
+            assert cks[0].size == 16i64
+            assert !cks[0].http_only
+            assert !cks[0].secure
+            assert cks[0].session
+        }?
+    }
+}
+
+test "upstream cookies: httpOnly, Strict, and Lax SameSite response headers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let routes: Map<str, SpecRoute> = Map.new()
+        routes.insert("/c-httponly", SpecRoute.Respond { status: 200u16, reason: "OK", headers: [("Set-Cookie", "a=b; HttpOnly; Path=/")], body: "" })
+        routes.insert("/c-strict", SpecRoute.Respond { status: 200u16, reason: "OK", headers: [("Set-Cookie", "s=1; SameSite=Strict; Path=/")], body: "" })
+        routes.insert("/c-lax", SpecRoute.Respond { status: 200u16, reason: "OK", headers: [("Set-Cookie", "l=2; SameSite=Lax; Path=/")], body: "" })
+        with_spec_page(move routes) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/c-httponly")?
+            let c1: Vec<Cookie> = p.cookies(mut b)?
+            assert c1.len() == 1u64 && c1[0].http_only
+
+            let _ = p.goto(mut b, "$prefix/c-strict")?
+            let _ = p.goto(mut b, "$prefix/c-lax")?
+            let all: Vec<Cookie> = p.cookies(mut b)?
+            let saw_strict: bool = false
+            let saw_lax: bool = false
+            for c in all {
+                if c.name == "s" && c.same_site == "Strict" { saw_strict = true }
+                if c.name == "l" && c.same_site == "Lax" { saw_lax = true }
+            }
+            assert saw_strict && saw_lax
+        }?
+    }
+}
+
+test "upstream cookies: set_cookies defaults to current URL and delete_cookies removes them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            p.set_cookies(mut b, [Cookie { name: "password", value: "123456" }])?
+            let doc_ck: str = p.evaluate(mut b, "document.cookie")?.as_str() ?? ""
+            assert doc_ck == "password=123456"
+            let cks: Vec<Cookie> = p.cookies(mut b)?
+            assert cks.len() == 1u64
+            p.delete_cookies(mut b, cks.view_of())?
+            assert p.cookies(mut b)?.is_empty()
+        }?
+    }
+}
+
+test "upstream cookies: filter by multiple URLs, subdomains, and nested paths" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            p.set_cookies(mut b, [
+                Cookie { url: "https://foo.com", name: "doggo", value: "woofs" },
+                Cookie { url: "https://bar.com", name: "catto", value: "purrs" },
+                Cookie { url: "https://baz.com", name: "birdo", value: "tweets" },
+                Cookie { url: "https://base_domain.com", domain: ".base_domain.com", name: "sub_ok", value: "1" },
+                Cookie { url: "https://top_only.com", domain: "top_only.com", name: "top_only", value: "1" },
+                Cookie { url: "https://pathsite.com", path: "/some_path", name: "nested", value: "1" },
+            ])?
+            let two: Vec<Cookie> = p.cookies(mut b, ["https://foo.com", "https://baz.com"])?
+            assert two.len() == 2u64
+
+            assert p.cookies(mut b, ["https://sub.base_domain.com"])?.len() == 1u64
+            assert p.cookies(mut b, ["https://base_domain.com"])?.len() == 1u64
+            assert p.cookies(mut b, ["https://sub.top_only.com"])?.len() == 0u64
+
+            assert p.cookies(mut b, ["https://pathsite.com/some_path/nested_path"])?.len() == 1u64
+            assert p.cookies(mut b, ["https://pathsite.com/some_path_looks_like_nested"])?.len() == 0u64
+        }?
+    }
+}

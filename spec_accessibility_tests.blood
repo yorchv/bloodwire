@@ -1,0 +1,59 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/accessibility.test.ts
+
+test "upstream accessibility: snapshot captures roles, names, values, states, and landmarks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            p.set_content(mut b, "<!DOCTYPE html><html lang='en'><head><title>Accessibility Test</title></head><body><div>Hello World</div><h1>Inputs</h1><input placeholder='Empty input' autofocus /><input placeholder='readonly input' readonly /><input placeholder='disabled input' disabled /><input aria-label='Input with whitespace' value='  ' /><input value='value only' /><input aria-placeholder='placeholder' value='and a value' /><div aria-hidden='true' id='desc'>This is a description!</div><input aria-placeholder='placeholder' value='and a value' aria-describedby='desc' /><select><option>First Option</option><option>Second Option</option></select><a href='https://example.com'>example</a></body></html>")?
+
+            p.focus(mut b, "[placeholder=\"Empty input\"]")?
+            let .Some(root) = p.accessibility_snapshot(mut b, true)? else {
+                fail Error.NotFound { message: "expected RootWebArea snapshot" }
+            }
+            assert root.role == "RootWebArea"
+            assert root.name == "Accessibility Test"
+            assert root.children.len() >= 11u64
+
+            assert root.children[0].role == "StaticText" && root.children[0].name == "Hello World"
+            assert root.children[1].role == "heading" && root.children[1].name == "Inputs" && root.children[1].level == 1i64
+            assert root.children[2].role == "textbox" && root.children[2].name == "Empty input" && root.children[2].focused
+            assert root.children[3].role == "textbox" && root.children[3].name == "readonly input" && root.children[3].readonly
+            assert root.children[4].role == "textbox" && root.children[4].name == "disabled input" && root.children[4].disabled
+            assert root.children[5].role == "textbox" && root.children[5].name == "Input with whitespace" && root.children[5].value == "  "
+            assert root.children[6].role == "textbox" && root.children[6].value == "value only"
+            assert root.children[8].role == "textbox" && root.children[8].description == "This is a description!"
+
+            // Combobox + options
+            let combo: view AxNode = root.children[9]
+            assert combo.role == "combobox" && combo.value == "First Option"
+            assert combo.children.len() == 2u64
+            assert combo.children[0].role == "option" && combo.children[0].name == "First Option" && combo.children[0].selected
+            assert combo.children[1].role == "option" && combo.children[1].name == "Second Option"
+
+            // Link
+            let link: view AxNode = root.children[10]
+            assert link.role == "link" && link.name == "example" && link.url == "https://example.com/"
+
+            // Landmarks fixture + interesting_only: false includes more nodes
+            let _ = p.goto(mut b, "$prefix/a11y/landmarks.html")?
+            let .Some(land_interesting) = p.accessibility_snapshot(mut b, true)? else {
+                fail Error.NotFound { message: "expected landmarks snapshot" }
+            }
+            let .Some(land_all) = p.accessibility_snapshot(mut b, false)? else {
+                fail Error.NotFound { message: "expected full landmarks snapshot" }
+            }
+            assert land_interesting.role == "RootWebArea"
+            assert land_interesting.children.len() >= 1u64
+            assert count_ax_nodes(land_all) >= count_ax_nodes(land_interesting)
+        }?
+    }
+}
+
+priv fn count_ax_nodes(n: AxNode) -> u64 {
+    let total: u64 = 1u64
+    for i in 0..n.children.len() {
+        total += count_ax_nodes(n.children[i])
+    }
+    total
+}

@@ -1,0 +1,418 @@
+namespace bloodwire
+
+priv const FAST_WS_READ_CHUNK: u64 = 262_144u64
+priv const FAST_WS_TOKEN: u64 = 1u64
+
+/// High-throughput loopback/plain WebSocket transport over `http.WsClient` + `std.sys.Net` +
+/// `std.sys.Poll`. Keeps a single persistent `Poller`, a reusable 256 KiB read buffer, a
+/// fast PRNG mask generator seeded once from `std.sys.Random`, and true batch queueing
+/// (`queue_text` + single-syscall `flush`).
+pub struct FastWs {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv poll_events: Vec<std.sys.PollEvent>,
+    priv client: http.WsClient,
+    priv rx_buf: std.bytes.Bytes,
+    priv pending: Vec<http.WsEvent>,
+    priv pending_at: u64,
+    priv mask_state: u64,
+    priv closed: bool,
+}
+
+/// Connects to a cleartext `ws://host:port/path` endpoint with `TCP_NODELAY`, persistent
+/// `Poller`, and 64 MiB frame / 128 MiB message limits.
+pub fn FastWs.connect(ws_url: str, timeout_ms: u64 = 10_000u64) -> FastWs
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let (host, port, target) = parse_ws_endpoint(ws_url)?
+    let addr: std.sys.SocketAddr = resolve_socket_addr(host, port)?
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+
+    let ts: std.os.Timespec = std.os.Timespec {
+        sec: (timeout_ms / 1_000u64).to_i64(),
+        nsec: ((timeout_ms % 1_000u64) * 1_000_000u64).to_i64(),
+    }
+    let fd: std.os.Fd = std.sys.Net.connect(addr, Option.Some(ts)) catch {
+        e => fail Error.Transport { message: "connect $ws_url: ${std.text.show(e)}" },
+    }
+    let nb_res: std.Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.Result.Ok(())
+    } catch {
+        e => std.Result.Err(e),
+    }
+    if nb_res is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail Error.Transport { message: "set_nonblocking: ${std.text.show(e)}" }
+    }
+
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error.Transport { message: "poll open: ${std.text.show(e)}" }
+        },
+    }
+    let reg_res: std.Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: FAST_WS_TOKEN }, std.sys.Interest.of(.Readable))?
+        std.Result.Ok(())
+    } catch {
+        e => std.Result.Err(e),
+    }
+    if reg_res is .Err(e) {
+        let _ = close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move fd)
+        fail Error.Transport { message: "poll register: ${std.text.show(e)}" }
+    }
+
+    // Seed once from OS CSPRNG (16B handshake nonce + 8B mask PRNG seed = 1 syscall total).
+    let rand_bytes: Vec<u8> = std.sys.Random.bytes(24u64) catch {
+        e => {
+            let _ = close_poller_quiet(mut poller)
+            std.sys.Net.close_quiet(move fd)
+            fail Error.Transport { message: "random bytes: ${std.text.show(e)}" }
+        },
+    }
+    let nonce: [u8; 16] = [
+        rand_bytes[0], rand_bytes[1], rand_bytes[2], rand_bytes[3],
+        rand_bytes[4], rand_bytes[5], rand_bytes[6], rand_bytes[7],
+        rand_bytes[8], rand_bytes[9], rand_bytes[10], rand_bytes[11],
+        rand_bytes[12], rand_bytes[13], rand_bytes[14], rand_bytes[15],
+    ]
+    let seed: u64 = load_u64_seed(rand_bytes.view_of(), 16u64)
+
+    let cfg: http.WsClientConfig = http.WsClientConfig {
+        max_frame_bytes: 67_108_864u64,
+        max_message_bytes: 134_217_728u64,
+        max_header_bytes: 65_536u64,
+        auto_pong: true,
+    }
+    let host_hdr: str = "$host:$port"
+    let client: http.WsClient = http.WsClient.connect(host_hdr, target, nonce, [], Option.None, cfg) catch {
+        e => {
+            let _ = close_poller_quiet(mut poller)
+            std.sys.Net.close_quiet(move fd)
+            fail Error.Transport { message: "ws handshake init: ${std.text.show(e)}" }
+        },
+    }
+
+    let ws: FastWs = FastWs {
+        fd: move fd,
+        poller: move poller,
+        poll_events: Vec.with_capacity(4u64),
+        client: move client,
+        rx_buf: std.bytes.Bytes.with_capacity(FAST_WS_READ_CHUNK),
+        pending: Vec.with_capacity(16u64),
+        pending_at: 0u64,
+        mask_state: if seed == 0u64 { 0x9e37_79b9_7f4a_7c15u64 } else { seed },
+        closed: false,
+    }
+
+    // Complete HTTP/1.1 101 Switching Protocols handshake.
+    let hs_res: std.Result<(), Error> = try {
+        ws.flush(deadline)?
+        loop {
+            let ev: Option<http.WsEvent> = ws.next_event(deadline)?
+            match move ev {
+                .Some(http.WsEvent.Opened { .. }) => break,
+                .Some(http.WsEvent.Closed(_)) | .None => fail Error.Closed { message: "WS closed during handshake" },
+                _ => (),
+            }
+        }
+        std.Result.Ok(())
+    } catch {
+        e => std.Result.Err(e),
+    }
+    if hs_res is .Err(e) {
+        ws.abort()
+        fail e
+    }
+    ws
+}
+
+/// Encodes a masked Text frame directly into `client.tx` with ZERO syscalls.
+/// Call `flush(deadline)` once after queuing a burst of frames.
+pub fn FastWs.queue_text(mut w: FastWs, text: str) fails { Error } {
+    if w.closed {
+        fail Error.Closed { message: "FastWs is closed" }
+    }
+    let mask: [u8; 4] = w.next_mask()
+    w.client.send_text(text, mask) catch {
+        e => fail Error.Transport { message: "ws encode: ${std.text.show(e)}" },
+    }
+}
+
+/// Flushes all queued outgoing bytes to the socket before `deadline` in as few `send_from`
+/// syscalls as possible (typically 1 syscall for an entire pipelined batch).
+pub fn FastWs.flush(mut w: FastWs, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    while w.client.has_tx() {
+        let tx_len: u64 = w.client.tx_view().len()
+        if tx_len == 0u64 { break }
+        let wrote: Option<u64> = try {
+            Option.Some(std.sys.Net.send_vectored2(w.fd, w.client.tx_view(), [])?)
+        } catch {
+            e => {
+                if e.kind is .WouldBlock {
+                    Option.None
+                } else {
+                    w.closed = true
+                    fail Error.Transport { message: "ws send: ${std.text.show(e)}" }
+                }
+            },
+        }
+        match wrote {
+            .Some(n) => {
+                if n == 0u64 {
+                    w.closed = true
+                    fail Error.Closed { message: "ws peer closed during send" }
+                }
+                w.client.consume_tx(n)
+            },
+            .None => {
+                let now: u64 = std.sys.Clock.now()
+                if now >= deadline {
+                    fail Error.Timeout { what: "ws flush" }
+                }
+                let rem: u64 = deadline - now
+                let _ = std.sys.Poll.modify_fd(mut w.poller, w.fd.borrow(), std.sys.Token { raw: FAST_WS_TOKEN }, std.sys.Interest.of(.Writable)) catch {
+                    e => fail Error.Transport { message: "poll modify writable: ${std.text.show(e)}" },
+                }
+                let ready: u64 = std.sys.Poll.wait(mut w.poller, mut w.poll_events, Option.Some(rem)) catch {
+                    e => fail Error.Transport { message: "poll wait writable: ${std.text.show(e)}" },
+                }
+                let _ = std.sys.Poll.modify_fd(mut w.poller, w.fd.borrow(), std.sys.Token { raw: FAST_WS_TOKEN }, std.sys.Interest.of(.Readable)) catch {
+                    e => fail Error.Transport { message: "poll modify readable: ${std.text.show(e)}" },
+                }
+                if ready == 0u64 && std.sys.Clock.now() >= deadline {
+                    fail Error.Timeout { what: "ws flush" }
+                }
+            },
+        }
+    }
+}
+
+/// Queues and immediately flushes one Text frame.
+pub fn FastWs.send_text(mut w: FastWs, text: str, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    w.queue_text(text)?
+    w.flush(deadline)?
+}
+
+/// Pops the next already-decoded WebSocket event from `w.pending` with ZERO syscalls.
+pub fn FastWs.try_next_buffered(mut w: FastWs) -> Option<http.WsEvent> {
+    if w.pending_at < w.pending.len() {
+        let idx: u64 = w.pending_at
+        w.pending_at += 1u64
+        let ev: http.WsEvent = std.Vec.replace(mut w.pending, idx, http.WsEvent.Pong([])) catch {
+            std.NotFound {} => http.WsEvent.Pong([]),
+        }
+        if w.pending_at >= w.pending.len() {
+            w.pending.clear()
+            w.pending_at = 0u64
+        }
+        return Option.Some(move ev)
+    }
+    Option.None
+}
+
+/// Returns the next decoded WebSocket event before `deadline`, reusing `rx_buf` and `poller`.
+pub fn FastWs.next_event(mut w: FastWs, deadline: u64) -> Option<http.WsEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    loop {
+        if w.pending_at < w.pending.len() {
+            let idx: u64 = w.pending_at
+            w.pending_at += 1u64
+            let ev: http.WsEvent = std.Vec.replace(mut w.pending, idx, http.WsEvent.Pong([])) catch {
+                std.NotFound {} => http.WsEvent.Pong([]),
+            }
+            if w.pending_at >= w.pending.len() {
+                w.pending.clear()
+                w.pending_at = 0u64
+            }
+            return Option.Some(move ev)
+        }
+        if w.closed || (w.client.phase() is http.WsPhase.Closed) {
+            return Option.None
+        }
+
+        // Non-blocking read up to 256 KiB into our persistent rx_buf.
+        w.rx_buf.clear()
+        let got: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(w.fd, mut w.rx_buf, FAST_WS_READ_CHUNK)?)
+        } catch {
+            e => {
+                if e.kind is .WouldBlock {
+                    Option.None
+                } else {
+                    w.closed = true
+                    fail Error.Transport { message: "ws recv: ${std.text.show(e)}" }
+                }
+            },
+        }
+
+        match got {
+            .None => {
+                let now: u64 = std.sys.Clock.now()
+                if now >= deadline {
+                    fail Error.Timeout { what: "ws recv" }
+                }
+                let rem: u64 = deadline - now
+                let ready: u64 = std.sys.Poll.wait(mut w.poller, mut w.poll_events, Option.Some(rem)) catch {
+                    e => fail Error.Transport { message: "poll wait readable: ${std.text.show(e)}" },
+                }
+                if ready == 0u64 && std.sys.Clock.now() >= deadline {
+                    fail Error.Timeout { what: "ws recv" }
+                }
+            },
+            .Some(0u64) => {
+                w.client.on_eof(mut w.pending)
+                w.closed = true
+            },
+            .Some(_) => {
+                w.client.receive(w.rx_buf.view_of(), mut w.pending) catch {
+                    e => {
+                        w.closed = true
+                        fail Error.Transport { message: "ws decode: ${std.text.show(e)}" }
+                    },
+                }
+                while w.client.has_pending_reply() {
+                    let mask: [u8; 4] = w.next_mask()
+                    let _ = w.client.encode_next_reply(mask)
+                }
+                if w.client.has_tx() {
+                    let reply_dl: u64 = std.num.max(deadline, deadline_from_ms(5_000u64))
+                    w.flush(reply_dl)?
+                }
+            },
+        }
+    }
+}
+
+/// Gracefully closes the WebSocket, releasing its Poller and socket descriptor.
+pub fn FastWs.close(move w: FastWs, timeout_ms: u64 = 1_000u64)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let FastWs { fd, poller, client, closed, mask_state, .. } = move w
+    if !closed && (client.phase() is http.WsPhase.Open) {
+        let mask: [u8; 4] = step_mask(mut mask_state)
+        let encoded: bool = try {
+            client.close(http.WsClose.normal(), mask)?
+            true
+        } catch {
+            e => {
+                let _ = e
+                false
+            },
+        }
+        if encoded && client.has_tx() {
+            let _ = std.sys.Net.send_vectored2(fd, client.tx_view(), []) catch { std.sys.IoError { .. } => 0u64 }
+        }
+    }
+    let _ = timeout_ms
+    let _ = close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Immediately closes the Poller and socket descriptor without a close handshake.
+pub fn FastWs.abort(move w: FastWs)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let FastWs { fd, poller, .. } = move w
+    let _ = close_poller_quiet(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_poller_quiet(mut poller: std.sys.Poller) -> bool
+    needs { std.sys.Poll }
+{
+    try {
+        std.sys.Poll.close(mut poller)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn FastWs.next_mask(mut w: FastWs) -> [u8; 4] {
+    step_mask(mut w.mask_state)
+}
+
+@overflow(wrap)
+priv fn step_mask(mut state: u64) -> [u8; 4] {
+    let x: u64 = state
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    state = x
+    let z: u64 = x * 0x2545_f491_4f6c_dd1du64
+    [
+        ((z >> 56u64) & 0xffu64).to_u8(),
+        ((z >> 48u64) & 0xffu64).to_u8(),
+        ((z >> 40u64) & 0xffu64).to_u8(),
+        ((z >> 32u64) & 0xffu64).to_u8(),
+    ]
+}
+
+@overflow(wrap)
+priv fn load_u64_seed(bs: [u8], at: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0..8u64 {
+        if at + i < bs.len() {
+            acc = (acc << 8u64) | bs[at + i].to_u64()
+        }
+    }
+    acc
+}
+
+priv fn parse_ws_endpoint(ws_url: str) -> (str, u16, str) fails { Error } {
+    if !ws_url.starts_with("ws://") {
+        fail Error.Transport { message: "FastWs only supports ws:// URLs, got: $ws_url" }
+    }
+    let rest: str = ws_url[5..ws_url.len()].clone()
+    let slash: u64 = rest.find("/") catch { std.NotFound {} => rest.len() }
+    let authority: str = rest[0..slash].clone()
+    let target: str = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" }
+    let colon: u64 = authority.find(":") catch { std.NotFound {} => authority.len() }
+    let host: str = authority[0..colon].clone()
+    let port: u16 = if colon < authority.len() {
+        let pstr: str = authority[(colon + 1u64)..authority.len()].clone()
+        let p64: u64 = std.num.parse_u64(pstr) catch {
+            std.Malformed { .. } | std.Overflow {} => fail Error.Transport { message: "invalid WS port in $ws_url" },
+        }
+        p64.to_u16()
+    } else {
+        80u16
+    }
+    (move host, port, move target)
+}
+
+priv fn resolve_socket_addr(host: str, port: u16) -> std.sys.SocketAddr
+    needs { std.sys.Dns }
+    fails { Error }
+{
+    let direct: Option<std.sys.Ipv4Addr> = try { Option.Some(std.sys.Ipv4Addr.parse(host)?) } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    if direct is .Some(ip) {
+        return std.sys.SocketAddr.V4 { ip, port }
+    }
+    let addrs: Vec<str> = std.sys.Dns.resolve(host) catch {
+        e => fail Error.Transport { message: "resolve $host: ${std.text.show(e)}" },
+    }
+    for a in addrs {
+        let parsed: Option<std.sys.Ipv4Addr> = try { Option.Some(std.sys.Ipv4Addr.parse(a)?) } catch {
+            std.Malformed { .. } => Option.None,
+        }
+        if parsed is .Some(ip) {
+            return std.sys.SocketAddr.V4 { ip, port }
+        }
+    }
+    fail Error.Transport { message: "no IPv4 address resolved for $host" }
+}

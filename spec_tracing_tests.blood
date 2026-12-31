@@ -1,0 +1,44 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/tracing.test.ts
+
+test "upstream tracing: default categories, custom categories, screenshots, bytes & path output" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let out_path: str = "/tmp/blood-pptr-trace-${std.sys.Clock.now()}.json"
+
+            // Default categories include "toplevel" + write to file + return exact bytes
+            p.tracing_start(mut b, TracingOptions { path: out_path.clone(), screenshots: true })?
+            let _ = p.goto(mut b, "$prefix/grid.html")?
+            let trace_bytes: Vec<u8> = p.tracing_stop(mut b)?
+            assert !trace_bytes.is_empty()
+            assert (std.sys.Fs.exists(out_path) ?? false)
+
+            let file_text: str = std.sys.Fs.read_text(out_path) catch {
+                std.sys.IoError { .. } => fail Error.Io { message: "failed to read trace output" },
+                std.Malformed { .. } => fail Error.Json { message: "trace output invalid UTF-8" },
+            }
+            let _ = try {
+                std.sys.Fs.remove(out_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            assert file_text.len() == trace_bytes.len()
+            assert file_text.contains("\"traceEvents\"")
+            assert file_text.contains("\"toplevel\"")
+
+            // Custom categories excluding toplevel
+            p.tracing_start(mut b, TracingOptions {
+                categories: ["-*", "disabled-by-default-devtools.timeline.frame"],
+            })?
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            let custom_bytes: Vec<u8> = p.tracing_stop(mut b)?
+            let custom_text: str = std.text.from_utf8(custom_bytes) catch {
+                std.Malformed { .. } => fail Error.Json { message: "custom trace invalid UTF-8" },
+            }
+            assert custom_text.contains("\"traceEvents\"")
+            assert !custom_text.contains("\"cat\":\"toplevel\"")
+        }?
+    }
+}

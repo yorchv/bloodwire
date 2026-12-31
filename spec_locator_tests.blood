@@ -1,0 +1,56 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/locator.test.ts
+
+test "upstream locator: click, multi-selector (::-p-text + ::-p-xpath), and out-of-viewport" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            p.set_viewport(mut b, 500i64, 500i64, 1.0)?
+
+            // Basic click
+            p.set_content(mut b, "<button onclick=\"this.innerText = 'clicked';\">test</button>")?
+            p.locator("button").click(mut p, mut b)?
+            assert (p.eval_selector(mut b, "button", "el => el.innerText")?.as_str() ?? "") == "clicked"
+
+            // Multiple selectors: ::-p-text() and ::-p-xpath()
+            p.set_content(mut b, "<button onclick=\"this.innerText = 'clicked';\">test</button>")?
+            p.locator("::-p-text(test), ::-p-xpath(/button)").click(mut p, mut b)?
+            assert (p.eval_selector(mut b, "button", "el => el.innerText")?.as_str() ?? "") == "clicked"
+
+            // Out-of-viewport button auto-scrolls and clicks
+            p.set_content(mut b, "<button style='margin-top: 600px;' onclick=\"this.innerText = 'clicked';\">test</button>")?
+            p.locator("button").click(mut p, mut b)?
+            assert (p.eval_selector(mut b, "button", "el => el.innerText")?.as_str() ?? "") == "clicked"
+        }?
+    }
+}
+
+test "upstream locator: waits for delayed visibility/enabled, fill, hover, and shadow >>>" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            p.set_viewport(mut b, 500i64, 500i64, 1.0)?
+
+            // Delayed visibility + enabled
+            p.set_content(mut b, "<button disabled style='display:none' onclick=\"this.innerText = 'go';\">wait</button><script>setTimeout(() => { const b = document.querySelector('button'); b.style.display = 'block'; setTimeout(() => { b.disabled = false; }, 60); }, 60);</script>")?
+            p.locator("button").set_timeout(5_000u64).click(mut p, mut b)?
+            assert (p.eval_selector(mut b, "button", "el => el.innerText")?.as_str() ?? "") == "go"
+
+            // Locator.fill on input + select
+            p.set_content(mut b, "<input id='name' value='old'/><select id='sel'><option value='a'>A</option><option value='b'>B</option></select>")?
+            p.locator("#name").fill(mut p, mut b, "hello world")?
+            assert (p.eval_selector(mut b, "#name", "el => el.value")?.as_str() ?? "") == "hello world"
+            p.locator("#sel").fill(mut p, mut b, "b")?
+            assert (p.eval_selector(mut b, "#sel", "el => el.value")?.as_str() ?? "") == "b"
+
+            // Locator.hover
+            p.set_content(mut b, "<button onmouseenter=\"this.dataset.hovered = 'yes';\">h</button>")?
+            p.locator("button").hover(mut p, mut b)?
+            assert (p.eval_selector(mut b, "button", "el => el.dataset.hovered")?.as_str() ?? "") == "yes"
+
+            // Shadow DOM piercing with >>>
+            p.set_content(mut b, "<div id='host'></div><script>const s = document.getElementById('host').attachShadow({mode:'open'}); s.innerHTML = '<button onclick=\"this.innerText=\\'shadow-ok\\'\">push</button>';</script>")?
+            p.locator("#host >>> button").click(mut p, mut b)?
+            assert (p.evaluate(mut b, "document.getElementById('host').shadowRoot.querySelector('button').innerText")?.as_str() ?? "") == "shadow-ok"
+        }?
+    }
+}

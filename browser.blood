@@ -1,0 +1,435 @@
+namespace bloodwire
+
+/// A running Chrome/Chromium instance driven over CDP.
+/// Owns the WebSocket transport and (when launched) the linear child process.
+pub struct Browser {
+    pub conn: CdpConnection,
+    priv child: Option<std.sys.IoChild>,
+}
+
+/// Connects to an already-running Chrome instance by WebSocket URL.
+pub fn Browser.connect(ws_url: str, timeout_ms: u64 = 10_000u64) -> Browser
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let conn: CdpConnection = CdpConnection.connect(ws_url, timeout_ms)?
+    Browser {
+        conn: move conn,
+        child: Option.None,
+    }
+}
+
+/// Returns the browser's WebSocket endpoint URL.
+pub fn Browser.ws_url(b: Browser) -> str {
+    b.conn.ws_url.clone()
+}
+
+/// Sends a browser-level CDP command (no sessionId).
+pub fn Browser.send(
+    mut b: Browser,
+    method: str,
+    params_json: str = "{}",
+    timeout_ms: u64 = 30_000u64,
+) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    b.conn.send(Option.None, method, params_json, timeout_ms)?
+}
+
+/// Returns the browser version info (`Browser.getVersion`).
+pub fn Browser.version_info(mut b: Browser) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    b.send("Browser.getVersion")?
+}
+
+/// Creates a fresh isolated incognito BrowserContext and returns its `browserContextId`.
+pub fn Browser.create_context(mut b: Browser) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let res: std.json.Value = b.send("Target.createBrowserContext", "{}")?
+    let id: str = val_str(res, "browserContextId")
+    if id.is_empty() {
+        fail Error.Protocol { method: "Target.createBrowserContext", code: -1i64, message: "missing browserContextId" }
+    }
+    id
+}
+
+/// Disposes an isolated BrowserContext and closes all its pages.
+pub fn Browser.dispose_context(mut b: Browser, context_id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let params: str = "{\"browserContextId\":${json_str(context_id)}}"
+    let _ = b.send("Target.disposeBrowserContext", params)?
+}
+
+/// Opens a new Page (in `context_id` if provided, else default context), attaches a flattened
+/// CDP session, and enables `Page`, `Runtime`, `Network`, and `DOM`.
+pub fn Browser.new_page(mut b: Browser, context_id: Option<str> = Option.None) -> Page
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let create_params: str = match context_id {
+        .Some(cid) => "{\"url\":\"about:blank\",\"browserContextId\":${json_str(cid)}}",
+        .None => "{\"url\":\"about:blank\"}",
+    }
+    let created: std.json.Value = b.send("Target.createTarget", create_params)?
+    let target_id: str = val_str(created, "targetId")
+    if target_id.is_empty() {
+        fail Error.Protocol { method: "Target.createTarget", code: -1i64, message: "missing targetId" }
+    }
+
+    let attach_params: str = "{\"targetId\":${json_str(target_id)},\"flatten\":true}"
+    let attached: std.json.Value = b.send("Target.attachToTarget", attach_params)?
+    let session_id: str = val_str(attached, "sessionId")
+    if session_id.is_empty() {
+        fail Error.Protocol { method: "Target.attachToTarget", code: -1i64, message: "missing sessionId" }
+    }
+
+    let page: Page = Page.new(target_id, session_id, context_id)
+    // Pipeline domain enables + Target.setAutoAttach + Page.getFrameTree into ONE single socket write!
+    let sid: Option<str> = Option.Some(page.session_id.clone())
+    let _ = b.conn.queue(sid, "Page.enable")?
+    let _ = b.conn.queue(sid, "Runtime.enable")?
+    let _ = b.conn.queue(sid, "Network.enable")?
+    let _ = b.conn.queue(sid, "Page.setLifecycleEventsEnabled", "{\"enabled\":true}")?
+    let _ = b.conn.queue(sid, "Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":false,\"flatten\":true}")?
+    let tree_id: u64 = b.conn.queue(sid, "Page.getFrameTree")?
+    b.conn.flush(30_000u64)?
+    let tree: std.json.Value = b.conn.wait_for_id(tree_id, "Page.getFrameTree", 30_000u64)?
+    if tree.get_view("frameTree") is .Some(ft) {
+        if ft.get_view("frame") is .Some(fr) {
+            page.main_frame_id = val_str(fr, "id")
+            page.current_url = val_str(fr, "url", "about:blank")
+        }
+    }
+    page
+}
+
+/// Closes a Page target and purges any buffered CDP events for its session.
+pub fn Browser.close_page(mut b: Browser, page: Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let params: str = "{\"targetId\":${json_str(page.target_id)}}"
+    let _ = b.send("Target.closeTarget", params)?
+    let _ = b.conn.drain_session_events(page.session_id, false)
+}
+
+/// Reads all cookies for a BrowserContext (or default context when `None`).
+pub fn Browser.cookies(mut b: Browser, context_id: Option<str> = Option.None) -> Vec<Cookie>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let params: str = match context_id {
+        .Some(cid) => "{\"browserContextId\":${json_str(cid)}}",
+        .None => "{}",
+    }
+    let res: std.json.Value = b.send("Storage.getCookies", params)?
+    let out: Vec<Cookie> = []
+    if res.get_view("cookies") is .Some(list) {
+        match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item: view std.json.Value = items[i]
+                    out.push(Cookie {
+                        name: val_str(item, "name"),
+                        value: val_str(item, "value"),
+                        domain: val_str(item, "domain"),
+                        path: val_str(item, "path", "/"),
+                        url: "",
+                        expires: val_f64(item, "expires", -1.0),
+                        size: val_i64(item, "size", 0i64),
+                        http_only: val_bool(item, "httpOnly", false),
+                        secure: val_bool(item, "secure", false),
+                        session: val_bool(item, "session", true),
+                        same_site: val_str(item, "sameSite"),
+                    })
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Sets cookies in a BrowserContext (or default context when `None`).
+pub fn Browser.set_cookies(mut b: Browser, context_id: Option<str>, cookies: [Cookie])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("{\"cookies\":[")
+    for i in 0..cookies.len() {
+        if i > 0u64 {
+            buf.push_byte(',')
+        }
+        let ck: view Cookie = cookies[i]
+        buf.push_byte('{')
+        let first: bool = true
+        push_field(mut buf, mut first, "name", json_str(ck.name))
+        push_field(mut buf, mut first, "value", json_str(ck.value))
+        if !ck.domain.is_empty() {
+            push_field(mut buf, mut first, "domain", json_str(ck.domain))
+        }
+        if !ck.path.is_empty() {
+            push_field(mut buf, mut first, "path", json_str(ck.path))
+        }
+        if !ck.url.is_empty() {
+            push_field(mut buf, mut first, "url", json_str(ck.url))
+        }
+        if ck.expires >= 0.0 {
+            push_field(mut buf, mut first, "expires", std.text.show(ck.expires))
+        }
+        if ck.http_only {
+            push_field(mut buf, mut first, "httpOnly", "true")
+        }
+        if ck.secure {
+            push_field(mut buf, mut first, "secure", "true")
+        }
+        if !ck.same_site.is_empty() {
+            push_field(mut buf, mut first, "sameSite", json_str(ck.same_site))
+        }
+        buf.push_byte('}')
+    }
+    buf.push_byte(']')
+    if context_id is .Some(cid) {
+        buf.push_str(",\"browserContextId\":")
+        buf.push_str(json_str(cid))
+    }
+    buf.push_byte('}')
+    let params: str = buf.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "invalid UTF-8 in set_cookies at $at" },
+    }
+    let _ = b.send("Storage.setCookies", params)?
+}
+
+/// Gracefully closes the browser. For a launched browser, sends `Browser.close` and reaps
+/// the child process; for a connected client (`Browser.connect`), disconnects its WebSocket
+/// without terminating the shared browser process.
+pub fn Browser.close(move b: Browser)
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let Browser { conn, child } = move b
+    match move child {
+        .Some(ch) => {
+            let _ = try { conn.send(Option.None, "Browser.close", "{}", 2_000u64)? } catch {
+                Error.Protocol { .. } | Error.Timeout { .. } | Error.Transport { .. } | Error.Closed { .. } | Error.Json { .. } | Error.Launch { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => std.json.Value.Null,
+            }
+            conn.close(1_000u64)
+            let exited: Option<std.sys.Exit> = ch.wait_within(2_000_000_000u64) catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            if exited is .Some(_) {
+                let _ = ch.close_exit() catch {
+                    std.sys.IoError { .. } => std.sys.Exit.Code { code: 0 },
+                }
+            } else {
+                ch.abort()
+            }
+        },
+        .None => {
+            conn.close(1_000u64)
+        },
+    }
+}
+
+/// Immediately aborts the browser connection and kills the child process.
+pub fn Browser.abort(move b: Browser)
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll }
+{
+    let Browser { conn, child } = move b
+    conn.abort()
+    match move child {
+        .Some(ch) => ch.abort(),
+        .None => (),
+    }
+}
+
+/// Lists all open browser context IDs (including `""` for the default context).
+pub fn Browser.browser_contexts(mut b: Browser) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let res: std.json.Value = b.send("Target.getBrowserContexts", "{}")?
+    let out: Vec<str> = [""]
+    if res.get_view("browserContextIds") is .Some(list) {
+        match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let s: str = items[i].as_str() ?? ""
+                    if !s.is_empty() {
+                        out.push(move s)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Lists all open CDP targets (`Target.getTargets`).
+pub fn Browser.targets(mut b: Browser) -> Vec<TargetInfo>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let res: std.json.Value = b.send("Target.getTargets", "{}")?
+    let out: Vec<TargetInfo> = []
+    if res.get_view("targetInfos") is .Some(list) {
+        match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item: view std.json.Value = items[i]
+                    out.push(TargetInfo {
+                        target_id: val_str(item, "targetId"),
+                        kind: val_str(item, "type"),
+                        url: val_str(item, "url"),
+                        browser_context_id: val_str(item, "browserContextId"),
+                    })
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Grants browser permissions for `origin` (e.g. `["geolocation"]`) via `Browser.grantPermissions`.
+pub fn Browser.override_permissions(
+    mut b: Browser,
+    origin: str,
+    permissions: [str],
+    context_id: Option<str> = Option.None,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("{\"origin\":")
+    buf.push_str(json_str(origin))
+    buf.push_str(",\"permissions\":[")
+    for i in 0..permissions.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        buf.push_str(json_str(map_cdp_permission(permissions[i])))
+    }
+    buf.push_byte(']')
+    if context_id is .Some(cid) {
+        buf.push_str(",\"browserContextId\":")
+        buf.push_str(json_str(cid))
+    }
+    buf.push_byte('}')
+    let params: str = buf.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "bad utf8 in override_permissions at $at" },
+    }
+    let _ = b.send("Browser.grantPermissions", params)?
+}
+
+priv fn map_cdp_permission(perm: str) -> str {
+    match perm {
+        "accelerometer" => "sensors",
+        "ambient-light-sensor" => "sensors",
+        "background-sync" => "backgroundSync",
+        "camera" => "videoCapture",
+        "clipboard-read" => "clipboardReadWrite",
+        "clipboard-write" => "clipboardSanitizedWrite",
+        "gyroscope" => "sensors",
+        "idle-detection" => "idleDetection",
+        "local-fonts" => "localFonts",
+        "magnetometer" => "sensors",
+        "microphone" => "audioCapture",
+        "midi-sysex" => "midiSysex",
+        "payment-handler" => "paymentHandler",
+        "periodic-background-sync" => "periodicBackgroundSync",
+        "persistent-storage" => "durableStorage",
+        "screen-wake-lock" => "wakeLockScreen",
+        "storage-access" => "storageAccess",
+        "system-wake-lock" => "wakeLockSystem",
+        "window-management" => "windowManagement",
+        _ => perm.clone(),
+    }
+}
+
+/// Configures download behavior (`"allow"`, `"deny"`, `"allowAndName"`, `"default"`) via `Browser.setDownloadBehavior`.
+pub fn Browser.set_download_behavior(
+    mut b: Browser,
+    behavior: str,
+    download_path: str = "",
+    context_id: Option<str> = Option.None,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("{\"behavior\":")
+    buf.push_str(json_str(behavior))
+    if !download_path.is_empty() {
+        buf.push_str(",\"downloadPath\":")
+        buf.push_str(json_str(download_path))
+    }
+    if context_id is .Some(cid) {
+        buf.push_str(",\"browserContextId\":")
+        buf.push_str(json_str(cid))
+    }
+    buf.push_str(",\"eventsEnabled\":true}")
+    let params: str = buf.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "bad utf8 in set_download_behavior at $at" },
+    }
+    let _ = b.send("Browser.setDownloadBehavior", params)?
+}
+
+/// Attaches to an existing page target (such as a `window.open` popup) and returns a `Page`.
+pub fn Browser.attach_target(mut b: Browser, target_id: str, context_id: Option<str> = Option.None) -> Page
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let attach_params: str = "{\"targetId\":${json_str(target_id)},\"flatten\":true}"
+    let attached: std.json.Value = b.send("Target.attachToTarget", attach_params)?
+    let session_id: str = val_str(attached, "sessionId")
+    if session_id.is_empty() {
+        fail Error.Protocol { method: "Target.attachToTarget", code: -1i64, message: "missing sessionId" }
+    }
+    let page: Page = Page.new(target_id, session_id, context_id)
+    let sid: Option<str> = Option.Some(page.session_id.clone())
+    let _ = b.conn.queue(sid, "Page.enable")?
+    let _ = b.conn.queue(sid, "Runtime.enable")?
+    let _ = b.conn.queue(sid, "Network.enable")?
+    let _ = b.conn.queue(sid, "Page.setLifecycleEventsEnabled", "{\"enabled\":true}")?
+    let _ = b.conn.queue(sid, "Target.setAutoAttach", "{\"autoAttach\":true,\"waitForDebuggerOnStart\":false,\"flatten\":true}")?
+    let tree_id: u64 = b.conn.queue(sid, "Page.getFrameTree")?
+    b.conn.flush(30_000u64)?
+    let tree: std.json.Value = b.conn.wait_for_id(tree_id, "Page.getFrameTree", 30_000u64)?
+    if tree.get_view("frameTree") is .Some(ft) {
+        if ft.get_view("frame") is .Some(fr) {
+            page.main_frame_id = val_str(fr, "id")
+            page.current_url = val_str(fr, "url", "about:blank")
+        }
+    }
+    page
+}
+
+/// Counts open `"page"` targets overall (when `context_id` is `None`) or in a specific context.
+pub fn Browser.pages_count(mut b: Browser, context_id: Option<str> = Option.None) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let targets: Vec<TargetInfo> = b.targets()?
+    let n: u64 = 0u64
+    for t in targets {
+        if t.kind == "page" {
+            match context_id {
+                .None => n += 1u64,
+                .Some(cid) => {
+                    if t.browser_context_id == cid {
+                        n += 1u64
+                    }
+                },
+            }
+        }
+    }
+    n
+}

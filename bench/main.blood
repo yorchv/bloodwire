@@ -1,0 +1,601 @@
+namespace bloodwire_bench
+
+priv fn now_ms() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.now().to_f64() / 1_000_000.0
+}
+
+priv fn median_ms(mut xs: Vec<f64>) -> f64 {
+    xs.sort_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    xs[xs.len() / 2u64]
+}
+
+priv fn launch_args() -> Vec<str> {
+    ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+}
+
+priv fn bench_cold_launch(base: str) -> f64
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { bloodwire.Error }
+{
+    let runs: Vec<f64> = []
+    for _ in 0..3u64 {
+        let t0: f64 = now_ms()
+        let b: bloodwire.Browser = bloodwire.launch(bloodwire.LaunchOptions { args: launch_args(), timeout_ms: 20_000u64 })?
+        defer { b.close() }
+        let p: bloodwire.Page = b.new_page()?
+        let _ = p.goto(mut b, "$base/empty.html")?
+        runs.push(now_ms() - t0)
+    }
+    median_ms(mut runs)
+}
+
+priv fn run_navigation(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    let _ = p.goto(mut b, "$base/empty.html")?
+    let _ = p.goto(mut b, "$base/empty.html#foo")?
+    let _ = p.goto(mut b, "$base/empty.html#bar")?
+    let _ = p.goto(mut b, "$base/grid.html")?
+    let _ = p.go_back(mut b)?
+    let _ = p.go_forward(mut b)?
+    let _ = p.reload(mut b)?
+}
+
+priv fn run_selectors(mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    p.set_content(mut b, "<!doctype html><html><body><div id='root'>hello</div></body></html>")?
+    let _ = p.evaluate(mut b, "(() => { for (let i = 0; i <= 1000; i++) { const s = document.createElement('section'); s.textContent = String(i); document.body.appendChild(s); } })()")?
+    let sum: i64 = p.eval_selector_all(mut b, "section", "ss => ss.reduce((a, s) => a + Number(s.textContent), 0)")?.as_i64() ?? 0i64
+    if sum != 500_500i64 { fail bloodwire.Error.Evaluation { message: "bad sum $sum" } }
+    let txt: str = p.eval_selector(mut b, "#root", "(e, s) => e.textContent + s", ["\"!\""])?.as_str() ?? ""
+    if txt != "hello!" { fail bloodwire.Error.Evaluation { message: "bad txt $txt" } }
+    let xp: Vec<bloodwire.ElementHandle> = p.query_selector_all(mut b, "xpath/html/body/div")?
+    if xp.len() != 1u64 { fail bloodwire.Error.Evaluation { message: "bad xpath len" } }
+}
+
+priv fn run_cookies_ctx(base: str, mut b: bloodwire.Browser)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    let cid: str = b.create_context()?
+    let p: bloodwire.Page = b.new_page(Option.Some(cid.clone()))?
+    let _ = p.goto(mut b, "$base/empty.html")?
+    p.set_cookies(mut b, [
+        bloodwire.Cookie { name: "c1", value: "v1" },
+        bloodwire.Cookie { name: "c2", value: "v2" },
+        bloodwire.Cookie { url: "https://foo.com", name: "doggo", value: "woofs" },
+        bloodwire.Cookie { url: "https://baz.com", name: "birdo", value: "tweets" },
+    ])?
+    let cks: Vec<bloodwire.Cookie> = p.cookies(mut b)?
+    if cks.len() != 2u64 { fail bloodwire.Error.Evaluation { message: "bad cookies len" } }
+    p.delete_cookies(mut b, cks.view_of())?
+    let two: Vec<bloodwire.Cookie> = p.cookies(mut b, ["https://foo.com", "https://baz.com"])?
+    if two.len() != 2u64 { fail bloodwire.Error.Evaluation { message: "bad url cookies len" } }
+    b.dispose_context(cid)?
+}
+
+priv fn run_frames(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    let _ = p.goto(mut b, "$base/frames/nested-frames.html")?
+    let fs: Vec<bloodwire.Frame> = p.frames(mut b)?
+    if fs.len() != 5u64 { fail bloodwire.Error.Evaluation { message: "bad frames len" } }
+    let u: str = fs[2].evaluate(mut p, mut b, "window.name")?.as_str() ?? ""
+    let d: str = fs[3].evaluate(mut p, mut b, "window.name")?.as_str() ?? ""
+    if u != "uno" || d != "dos" { fail bloodwire.Error.Evaluation { message: "bad frame names" } }
+}
+
+priv fn run_emulation(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    p.set_user_agent(mut b, "BloodBench/1.0")?
+    p.emulate_timezone(mut b, "America/Jamaica")?
+    p.emulate_media_type(mut b, Option.Some("print"))?
+    p.emulate_media_features(mut b, [("prefers-color-scheme", "dark"), ("prefers-reduced-motion", "reduce")])?
+    p.emulate_media_type(mut b, Option.None)?
+    for dpr in [1i64, 2i64, 3i64] {
+        p.set_viewport_options(mut b, bloodwire.Viewport { width: 800i64, height: 600i64, device_scale_factor: dpr.to_f64() })?
+        let _ = p.goto(mut b, "$base/resolution.html")?
+        let fs: i64 = p.evaluate(mut b, "parseInt(getComputedStyle(document.querySelector('p')).fontSize, 10)")?.as_i64() ?? 0i64
+        if fs != dpr { fail bloodwire.Error.Evaluation { message: "bad dpr $fs" } }
+    }
+}
+
+priv fn run_input(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    let _ = p.goto(mut b, "$base/input/textarea.html")?
+    let text200: str = "Hello world from Blood Puppeteer! Hello world from Blood Puppeteer! Hello world from Blood Puppeteer! Hello world from Blood Puppeteer! Hello world from Blood Puppeteer! 012345678901234567890123456789"
+    p.type_into(mut b, "textarea", text200)?
+    for _ in 0..20u64 { p.keyboard_press(mut b, "ArrowLeft")? }
+    p.keyboard_down(mut b, "Shift")?
+    for _ in 0..10u64 { p.keyboard_press(mut b, "ArrowLeft")? }
+    p.keyboard_up(mut b, "Shift")?
+    p.keyboard_press(mut b, "Backspace")?
+    p.click_with(mut b, "textarea", bloodwire.ClickOptions { count: 3i64 })?
+
+    let _ = p.goto(mut b, "$base/input/wheel.html")?
+    let .Some(wdiv) = p.query_selector(mut b, "div")? else { fail bloodwire.Error.NotFound { message: "no div" } }
+    let .Some(wb) = wdiv.bounding_box(mut p, mut b) else { fail bloodwire.Error.NotFound { message: "no box" } }
+    p.mouse_move(mut b, wb.x + wb.width / 2.0, wb.y + wb.height / 2.0)?
+    p.mouse_wheel(mut b, 0.0, -100.0)?
+}
+
+priv fn run_screenshots(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    p.set_viewport(mut b, 500i64, 500i64, 1.0)?
+    let _ = p.goto(mut b, "$base/grid.html")?
+    let s1: str = p.screenshot(mut b)?
+    let s2: str = p.screenshot(mut b, bloodwire.ScreenshotOptions { clip: Option.Some(bloodwire.Clip { x: 50.0, y: 100.0, width: 150.0, height: 100.0 }) })?
+    let s3: str = p.screenshot(mut b, bloodwire.ScreenshotOptions { clip: Option.Some(bloodwire.Clip { x: 0.0, y: 0.0, width: 11.0, height: 11.0 }) })?
+    let s4: str = p.screenshot(mut b, bloodwire.ScreenshotOptions { full_page: true })?
+    let .Some(box_el) = p.query_selector(mut b, ".box:nth-of-type(3)")? else { fail bloodwire.Error.NotFound { message: "no box" } }
+    let s5: str = box_el.screenshot(mut p, mut b)?
+    if s1.is_empty() || s2.is_empty() || s3.is_empty() || s4.is_empty() || s5.is_empty() {
+        fail bloodwire.Error.Evaluation { message: "empty screenshot" }
+    }
+}
+
+priv fn run_dialogs(mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    p.set_dialog_policy(mut b, bloodwire.DialogPolicy.Accept { prompt_text: "answer!" })
+    let _ = p.evaluate(mut b, "alert('yo')")?
+    let a: str = p.evaluate(mut b, "prompt('q?', 'yes.')")?.as_str() ?? ""
+    if a != "answer!" { fail bloodwire.Error.Evaluation { message: "bad prompt" } }
+    p.set_dialog_policy(mut b, bloodwire.DialogPolicy.Dismiss)
+    let d: std.json.Value = p.evaluate(mut b, "prompt('q?')")?
+    if !(d is .Null) { fail bloodwire.Error.Evaluation { message: "expected null" } }
+    p.clear_dialog_policy(mut b)
+}
+
+priv fn run_interception(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    p.set_intercept_policy(mut b, bloodwire.InterceptPolicy.ContinueAll { extra_headers: [("foo", "bar")] })?
+    let _ = p.goto(mut b, "$base/one-style.html")?
+    p.set_intercept_policy(mut b, bloodwire.InterceptPolicy.RespondSuffix {
+        url_suffix: "/empty.html",
+        status: 200i64,
+        content_type: "text/html",
+        body: "<h1>Intercepted!</h1>",
+    })?
+    let _ = p.goto(mut b, "$base/empty.html")?
+    p.clear_intercept_policy(mut b)?
+}
+
+priv fn time5(body: () -> () fails E) -> f64 needs { std.sys.Clock } fails E {
+    // 1 warmup + 5 measured runs
+    body()?
+    let xs: Vec<f64> = []
+    for _ in 0..5u64 {
+        let t0: f64 = now_ms()
+        body()?
+        xs.push(now_ms() - t0)
+    }
+    median_ms(mut xs)
+}
+
+priv fn bench_compute(args: Vec<std.json.Value>) -> std.Result<std.json.Value, str> {
+    let a: i64 = if args.len() > 0u64 { args[0].as_i64() ?? 0i64 } else { 0i64 }
+    let b: i64 = if args.len() > 1u64 { args[1].as_i64() ?? 0i64 } else { 0i64 }
+    std.Result.Ok(std.json.Value.parse(std.text.show(a * b)) catch { std.json.Bad { .. } => std.json.Value.Null })
+}
+
+priv fn run_pdf(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    let _ = p.goto(mut b, "$base/pdf.html")?
+    let bytes: Vec<u8> = p.pdf(mut b)?
+    if bytes.len() < 100u64 || bytes[0] != '%' {
+        fail bloodwire.Error.Evaluation { message: "bad pdf" }
+    }
+}
+
+priv fn run_select_inject(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    let _ = p.goto(mut b, "$base/input/select.html")?
+    let s1: Vec<str> = p.select(mut b, "select", ["blue"])?
+    let _ = p.evaluate(mut b, "globalThis.makeMultiple()")?
+    let s2: Vec<str> = p.select(mut b, "select", ["blue", "green", "red"])?
+    if s1.len() != 1u64 || s2.len() != 3u64 { fail bloodwire.Error.Evaluation { message: "bad select" } }
+    let h1: bloodwire.ElementHandle = p.add_script_tag(mut b, bloodwire.ScriptTagOptions { url: "/injectedfile.js" })?
+    let h2: bloodwire.ElementHandle = p.add_style_tag(mut b, bloodwire.StyleTagOptions { url: "/injectedstyle.css" })?
+    h1.dispose(mut p, mut b)?
+    h2.dispose(mut p, mut b)?
+}
+
+priv fn run_jshandle_ops(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    let _ = p.goto(mut b, "$base/input/button.html")?
+    let h: bloodwire.RemoteObject = p.evaluate_handle(mut b, "({ one: 1, two: 2, three: 3 })")?
+    let two: bloodwire.RemoteObject = h.get_property(mut p, mut b, "two")?
+    let v: i64 = two.json_value(mut p, mut b)?.as_i64() ?? 0i64
+    let props: Map<str, bloodwire.RemoteObject> = h.get_properties(mut p, mut b)?
+    if v != 2i64 || props.len() != 3u64 { fail bloodwire.Error.Evaluation { message: "bad jshandle" } }
+    two.dispose(mut p, mut b)?
+    h.dispose(mut p, mut b)?
+
+    let .Some(btn) = p.query_selector(mut b, "button")? else { fail bloodwire.Error.NotFound { message: "no btn" } }
+    let _ = btn.bounding_box(mut p, mut b)
+    let vis: bool = btn.is_visible(mut p, mut b)?
+    btn.hover(mut p, mut b)?
+    btn.click(mut p, mut b)?
+    btn.dispose(mut p, mut b)?
+    if !vis { fail bloodwire.Error.Evaluation { message: "btn not visible" } }
+}
+
+priv fn run_expose_fn_20(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    let _ = p.goto(mut b, "$base/empty.html")?
+    p.expose_function(mut b, "benchCompute", bench_compute)?
+    let total: i64 = p.evaluate(mut b, "(async () => { let s = 0; for (let i = 1; i <= 20; i++) s += await benchCompute(i, i + 1); return s; })()")?.as_i64() ?? 0i64
+    p.remove_exposed_function(mut b, "benchCompute")?
+    if total != 3080i64 { fail bloodwire.Error.Evaluation { message: "bad expose sum $total" } }
+}
+
+priv fn run_worker_oopif(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    p.clear_events()
+    let _ = p.goto(mut b, "$base/worker/worker.html")?
+    let dl: u64 = bloodwire.deadline_from_ms(5_000u64)
+    loop {
+        p.process_events(mut b)
+        let ready: bool = false
+        for m in p.console_messages {
+            if m.text.contains("workerFunction") { ready = true }
+        }
+        if ready && !p.workers(mut b).is_empty() { break }
+        if std.sys.Clock.now() >= dl { fail bloodwire.Error.Timeout { what: "worker bench" } }
+        let _ = b.conn.pump(20u64)?
+    }
+    let ws: Vec<bloodwire.WebWorker> = p.workers(mut b)
+    let wr: str = ws[0].evaluate(mut b, "globalThis.workerFunction()")?.as_str() ?? ""
+    if wr != "worker function result" { fail bloodwire.Error.Evaluation { message: "bad worker $wr" } }
+
+    let _ = p.goto(mut b, "$base/empty.html")?
+    let cross: str = base.replace("localhost", "127.0.0.1")
+    let _ = p.evaluate(mut b, "new Promise(res => { const f = document.createElement('iframe'); f.src = ${bloodwire.json_str("$cross/empty.html")}; f.onload = () => res(true); document.body.appendChild(f); })")?
+    let _ = b.conn.pump(50u64)?
+    let fs: Vec<bloodwire.Frame> = p.frames(mut b)?
+    let href: str = fs[1].evaluate(mut p, mut b, "location.href")?.as_str() ?? ""
+    if href != "$cross/empty.html" { fail bloodwire.Error.Evaluation { message: "bad oopif $href" } }
+}
+
+priv fn run_locator_actions(mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    p.set_viewport(mut b, 500i64, 500i64, 1.0)?
+    p.set_content(mut b, "<button onclick=\"this.innerText='clicked'\">test</button><input id='name' value='old'/><select id='sel'><option value='a'>A</option><option value='b'>B</option></select><div id='host'></div><script>(()=>{const s=document.getElementById('host').attachShadow({mode:'open'});s.innerHTML='<button onclick=\"this.innerText=\\'shadow\\'\">go</button>';})();</script>")?
+    p.locator("::-p-text(test), ::-p-xpath(/button)").click(mut p, mut b)?
+    p.locator("#name").fill(mut p, mut b, "hello world")?
+    p.locator("#sel").fill(mut p, mut b, "b")?
+    p.locator("#host >>> button").click(mut p, mut b)?
+    let v: str = p.eval_selector(mut b, "#name", "el => el.value")?.as_str() ?? ""
+    if v != "hello world" { fail bloodwire.Error.Evaluation { message: "bad locator fill" } }
+}
+
+priv fn run_a11y_snapshot(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    let _ = p.goto(mut b, "$base/a11y/landmarks.html")?
+    let .Some(s1) = p.accessibility_snapshot(mut b, true)? else { fail bloodwire.Error.Evaluation { message: "no a11y 1" } }
+    let .Some(s2) = p.accessibility_snapshot(mut b, false)? else { fail bloodwire.Error.Evaluation { message: "no a11y 2" } }
+    if s1.role != "RootWebArea" || s2.role != "RootWebArea" { fail bloodwire.Error.Evaluation { message: "bad a11y" } }
+}
+
+priv fn run_js_css_coverage(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    p.start_js_coverage(mut b)?
+    let _ = p.goto(mut b, "$base/jscoverage/simple.html")?
+    let jsc: Vec<bloodwire.CoverageEntry> = p.stop_js_coverage(mut b)?
+    if jsc.len() != 1u64 || jsc[0].ranges.len() != 2u64 { fail bloodwire.Error.Evaluation { message: "bad js cov" } }
+
+    p.start_css_coverage(mut b)?
+    let _ = p.goto(mut b, "$base/csscoverage/simple.html")?
+    let cssc: Vec<bloodwire.CoverageEntry> = p.stop_css_coverage(mut b)?
+    if cssc.len() != 1u64 || cssc[0].ranges.len() != 1u64 { fail bloodwire.Error.Evaluation { message: "bad css cov" } }
+}
+
+priv fn run_tracing_grid(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    p.tracing_start(mut b)?
+    let _ = p.goto(mut b, "$base/grid.html")?
+    let trace: Vec<u8> = p.tracing_stop(mut b)?
+    if trace.len() < 100u64 { fail bloodwire.Error.Evaluation { message: "bad trace" } }
+}
+
+priv fn run_touch_drag(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    let _ = p.goto(mut b, "$base/input/touchscreen.html")?
+    p.tap(mut b, "button")?
+    let _ = p.goto(mut b, "$base/input/drag-and-drop.html")?
+    if !p.is_drag_interception_enabled() {
+        p.set_drag_interception(mut b, true)?
+    }
+    let .Some(d) = p.query_selector(mut b, "#drag")? else { fail bloodwire.Error.NotFound { message: "no drag" } }
+    let .Some(z) = p.query_selector(mut b, "#drop")? else { fail bloodwire.Error.NotFound { message: "no drop" } }
+    d.drag_and_drop(mut p, mut b, z)?
+    let st: i64 = p.eval_selector(mut b, "#drag-state", "el => parseInt(el.innerHTML, 10)")?.as_i64() ?? 0i64
+    d.dispose(mut p, mut b)?
+    z.dispose(mut p, mut b)?
+    if st != 12334i64 { fail bloodwire.Error.Evaluation { message: "bad drag state $st" } }
+}
+
+priv fn run_cdpsession_ops(mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    let s: bloodwire.CdpSession = p.create_cdp_session(mut b)?
+    let _ = s.send(mut b, "Runtime.enable")?
+    for i in 0..5u64 {
+        let _ = s.send(mut b, "Runtime.evaluate", "{\"expression\":\"1 + $i\"}")?
+    }
+    s.detach(mut b)?
+}
+
+priv fn run_metrics_newdoc(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    let id: str = p.evaluate_on_new_document(mut b, "window.__b5 = 99;")?
+    let _ = p.goto(mut b, "$base/empty.html")?
+    let m: Map<str, f64> = p.metrics(mut b)?
+    let _ = p.evaluate(mut b, "window.__C5 = class {}; window.__i5 = new window.__C5();")?
+    let proto: bloodwire.RemoteObject = p.evaluate_handle(mut b, "window.__C5.prototype")?
+    let objs: bloodwire.RemoteObject = p.query_objects(mut b, proto)?
+    objs.dispose(mut p, mut b)?
+    proto.dispose(mut p, mut b)?
+    p.remove_script_to_evaluate_on_new_document(mut b, id)?
+    if m.len() < 15u64 { fail bloodwire.Error.Evaluation { message: "bad metrics len" } }
+}
+
+priv fn run_emulation_ext(mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    p.emulate_network_conditions(mut b, Option.Some(bloodwire.NetworkConditions.fast_3g()))?
+    p.emulate_network_conditions(mut b, Option.Some(bloodwire.NetworkConditions.slow_3g()))?
+    p.emulate_network_conditions(mut b, Option.None)?
+    p.emulate_cpu_throttling(mut b, Option.Some(4.0))?
+    p.emulate_cpu_throttling(mut b, Option.None)?
+    p.emulate_vision_deficiency(mut b, "achromatopsia")?
+    p.emulate_vision_deficiency(mut b, "none")?
+    p.emulate_focused_page(mut b, true)?
+    p.emulate_focused_page(mut b, false)?
+}
+
+priv fn run_wait_net_frame(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    p.set_extra_http_headers(mut b, [("x-bench", "wave5")])?
+    let _ = p.goto(mut b, "$base/empty.html")?
+    p.clear_events()
+    let _ = p.evaluate(mut b, "(() => { fetch('/digits/2.png'); const f = document.createElement('iframe'); f.src = '/grid.html'; document.body.appendChild(f); return true; })()")?
+    let req: bloodwire.HttpRequest = p.wait_for_request(mut b, "/digits/2.png", 5_000u64)?
+    let resp: bloodwire.HttpResponse = p.wait_for_response(mut b, "/digits/2.png", 5_000u64)?
+    let fr: bloodwire.Frame = p.wait_for_frame(mut b, "/grid.html", 5_000u64)?
+    p.set_extra_http_headers(mut b, [])?
+    if !req.url.ends_with("/digits/2.png") || resp.status != 200i64 || !fr.url.ends_with("/grid.html") {
+        fail bloodwire.Error.Evaluation { message: "bad wait_net_frame" }
+    }
+}
+
+priv fn run_aria_selectors(mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    p.set_content(mut b, "<button id='b1'>Submit</button><button id='b2'>Cancel</button><a href='#x' id='lnk'>Cancel</a>")?
+    let .Some(h1) = p.query_selector(mut b, "aria/Submit")? else { fail bloodwire.Error.NotFound { message: "no aria submit" } }
+    let .Some(h2) = p.query_selector(mut b, "aria/Cancel[role=\"button\"]")? else { fail bloodwire.Error.NotFound { message: "no aria cancel btn" } }
+    let .Some(h3) = p.query_selector(mut b, "aria/Cancel[role=\"link\"]")? else { fail bloodwire.Error.NotFound { message: "no aria cancel link" } }
+    let all: Vec<bloodwire.ElementHandle> = p.query_selector_all(mut b, "aria/[role=\"button\"]")?
+    h1.dispose(mut p, mut b)?
+    h2.dispose(mut p, mut b)?
+    h3.dispose(mut p, mut b)?
+    let cnt: u64 = all.len()
+    for h in move all { h.dispose(mut p, mut b)? }
+    if cnt != 2u64 { fail bloodwire.Error.Evaluation { message: "bad aria count" } }
+}
+
+priv fn bench_bf_ping(args: Vec<std.json.Value>) -> std.Result<std.json.Value, str> {
+    let s: str = if args.len() > 0u64 { args[0].as_str() ?? "" } else { "" }
+    std.Result.Ok(std.json.Value.parse(bloodwire.json_str("ok:$s")) catch { std.json.Bad { .. } => std.json.Value.Null })
+}
+
+priv fn run_bfcache_expose(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    p.expose_function(mut b, "bfPing", bench_bf_ping)?
+    let _ = p.goto(mut b, "$base/cached/bfcache/index.html")?
+    let _ = p.evaluate(mut b, "window.bfPing('1')")?
+    p.locator("a").click(mut p, mut b)?
+    p.wait_for_navigation(mut b, bloodwire.WaitUntil.Load, 5_000u64)?
+    let _ = p.go_back(mut b)?
+    let r: str = p.evaluate(mut b, "window.bfPing('2')")?.as_str() ?? ""
+    p.remove_exposed_function(mut b, "bfPing")?
+    if r != "ok:2" { fail bloodwire.Error.Evaluation { message: "bad bfcache ping $r" } }
+}
+
+priv fn run_heap_snapshot(base: str, mut b: bloodwire.Browser, mut p: bloodwire.Page)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    let _ = p.goto(mut b, "$base/empty.html")?
+    let out_p: str = "/tmp/blood-bench-heap.heapsnapshot"
+    let bytes: Vec<u8> = p.capture_heap_snapshot(mut b, out_p)?
+    let _ = try { std.sys.Fs.remove(out_p)?; true } catch { std.sys.IoError { .. } => false }
+    if bytes.len() < 1000u64 { fail bloodwire.Error.Evaluation { message: "bad heap snapshot" } }
+}
+
+priv fn run_workloads(base: str, cold: f64, mut b: bloodwire.Browser) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    let ctx: str = b.create_context()?
+    let p: bloodwire.Page = b.new_page(Option.Some(ctx.clone()))?
+
+    let nav: f64 = time5() { run_navigation(base, mut b, mut p)? }?
+    let sel: f64 = time5() { run_selectors(mut b, mut p)? }?
+    let cks: f64 = time5() { run_cookies_ctx(base, mut b)? }?
+    let frm: f64 = time5() { run_frames(base, mut b, mut p)? }?
+    let emu: f64 = time5() { run_emulation(base, mut b, mut p)? }?
+    let inp: f64 = time5() { run_input(base, mut b, mut p)? }?
+    let sht: f64 = time5() { run_screenshots(base, mut b, mut p)? }?
+    let dlg: f64 = time5() { run_dialogs(mut b, mut p)? }?
+    let icp: f64 = time5() { run_interception(base, mut b, mut p)? }?
+    let pdf: f64 = time5() { run_pdf(base, mut b, mut p)? }?
+    let si: f64 = time5() { run_select_inject(base, mut b, mut p)? }?
+    let jsh: f64 = time5() { run_jshandle_ops(base, mut b, mut p)? }?
+    let exp: f64 = time5() { run_expose_fn_20(base, mut b, mut p)? }?
+    let wo: f64 = time5() { run_worker_oopif(base, mut b, mut p)? }?
+    let loc: f64 = time5() { run_locator_actions(mut b, mut p)? }?
+    let a11y: f64 = time5() { run_a11y_snapshot(base, mut b, mut p)? }?
+    let cov: f64 = time5() { run_js_css_coverage(base, mut b, mut p)? }?
+    let trc: f64 = time5() { run_tracing_grid(base, mut b, mut p)? }?
+    let td: f64 = time5() { run_touch_drag(base, mut b, mut p)? }?
+    let cdp_s: f64 = time5() { run_cdpsession_ops(mut b, mut p)? }?
+    let mnd: f64 = time5() { run_metrics_newdoc(base, mut b, mut p)? }?
+    let eext: f64 = time5() { run_emulation_ext(mut b, mut p)? }?
+    let wnf: f64 = time5() { run_wait_net_frame(base, mut b, mut p)? }?
+    let aria: f64 = time5() { run_aria_selectors(mut b, mut p)? }?
+    let bfc: f64 = time5() { run_bfcache_expose(base, mut b, mut p)? }?
+    let heap: f64 = time5() { run_heap_snapshot(base, mut b, mut p)? }?
+
+    b.dispose_context(ctx)?
+    "{\"cold_launch\":${std.text.show(cold)},\"navigation\":${std.text.show(nav)},\"selectors_1001\":${std.text.show(sel)},\"cookies_ctx\":${std.text.show(cks)},\"frames_nested\":${std.text.show(frm)},\"emulation\":${std.text.show(emu)},\"input_kbd_mouse\":${std.text.show(inp)},\"screenshots\":${std.text.show(sht)},\"dialogs\":${std.text.show(dlg)},\"interception\":${std.text.show(icp)},\"pdf_print\":${std.text.show(pdf)},\"select_inject\":${std.text.show(si)},\"jshandle_ops\":${std.text.show(jsh)},\"expose_fn_20\":${std.text.show(exp)},\"worker_oopif\":${std.text.show(wo)},\"locator_actions\":${std.text.show(loc)},\"a11y_snapshot\":${std.text.show(a11y)},\"js_css_coverage\":${std.text.show(cov)},\"tracing_grid\":${std.text.show(trc)},\"touch_drag\":${std.text.show(td)},\"cdpsession_ops\":${std.text.show(cdp_s)},\"metrics_newdoc\":${std.text.show(mnd)},\"emulation_ext\":${std.text.show(eext)},\"wait_net_frame\":${std.text.show(wnf)},\"aria_selectors\":${std.text.show(aria)},\"bfcache_expose\":${std.text.show(bfc)},\"heap_snapshot\":${std.text.show(heap)}}\n"
+}
+
+priv fn run_profile(base: str, mut b: bloodwire.Browser) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { bloodwire.Error }
+{
+    let ctx: str = b.create_context()?
+    let p: bloodwire.Page = b.new_page(Option.Some(ctx.clone()))?
+    // Warmup
+    run_js_css_coverage(base, mut b, mut p)?
+    run_tracing_grid(base, mut b, mut p)?
+
+    let s_js: Vec<f64> = []
+    let g_js: Vec<f64> = []
+    let e_js: Vec<f64> = []
+    let s_css: Vec<f64> = []
+    let g_css: Vec<f64> = []
+    let e_css: Vec<f64> = []
+    for _ in 0..5u64 {
+        let t0: f64 = now_ms()
+        p.start_js_coverage(mut b)?
+        let t1: f64 = now_ms()
+        let _ = p.goto(mut b, "$base/jscoverage/simple.html")?
+        let t2: f64 = now_ms()
+        let _ = p.stop_js_coverage(mut b)?
+        let t3: f64 = now_ms()
+        p.start_css_coverage(mut b)?
+        let t4: f64 = now_ms()
+        let _ = p.goto(mut b, "$base/csscoverage/simple.html")?
+        let t5: f64 = now_ms()
+        let _ = p.stop_css_coverage(mut b)?
+        let t6: f64 = now_ms()
+        s_js.push(t1 - t0); g_js.push(t2 - t1); e_js.push(t3 - t2)
+        s_css.push(t4 - t3); g_css.push(t5 - t4); e_css.push(t6 - t5)
+    }
+
+    let tr_s: Vec<f64> = []
+    let tr_g: Vec<f64> = []
+    let tr_e: Vec<f64> = []
+    let tr_sz: u64 = 0u64
+    for _ in 0..5u64 {
+        let t0: f64 = now_ms()
+        p.tracing_start(mut b)?
+        let t1: f64 = now_ms()
+        let _ = p.goto(mut b, "$base/grid.html")?
+        let t2: f64 = now_ms()
+        let bytes: Vec<u8> = p.tracing_stop(mut b)?
+        let t3: f64 = now_ms()
+        tr_sz = bytes.len()
+        tr_s.push(t1 - t0); tr_g.push(t2 - t1); tr_e.push(t3 - t2)
+    }
+
+    b.dispose_context(ctx)?
+    "{\"cov_startJS\":${std.text.show(median_ms(mut s_js))},\"cov_gotoJS\":${std.text.show(median_ms(mut g_js))},\"cov_stopJS\":${std.text.show(median_ms(mut e_js))},\"cov_startCSS\":${std.text.show(median_ms(mut s_css))},\"cov_gotoCSS\":${std.text.show(median_ms(mut g_css))},\"cov_stopCSS\":${std.text.show(median_ms(mut e_css))},\"trace_start\":${std.text.show(median_ms(mut tr_s))},\"trace_goto\":${std.text.show(median_ms(mut tr_g))},\"trace_stop\":${std.text.show(median_ms(mut tr_e))},\"trace_bytes\":$tr_sz}\n"
+}
+
+priv fn run_all(base: str, profile_only: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { bloodwire.Error }
+{
+    let cold: f64 = if profile_only { 0.0 } else { bench_cold_launch(base)? }
+    let b: bloodwire.Browser = bloodwire.launch(bloodwire.LaunchOptions { args: launch_args(), timeout_ms: 20_000u64 })?
+    let run_res: std.Result<str, bloodwire.Error> = try {
+        if profile_only {
+            std.Result.Ok(run_profile(base, mut b)?)
+        } else {
+            std.Result.Ok(run_workloads(base, cold, mut b)?)
+        }
+    } catch {
+        e => std.Result.Err(e),
+    }
+    b.close()
+    match move run_res {
+        .Ok(out) => {
+            let _ = try { std.sys.Stdio.write_out(out)?; true } catch { std.sys.IoError { .. } => false }
+        },
+        .Err(e) => fail e,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: bloodwire_bench <base_url> [--profile]")
+            return 2u8
+        }
+        let base: str = args[0].clone()
+        let profile_only: bool = args.len() > 1u64 && args[1] == "--profile"
+        let res: std.Result<(), bloodwire.Error> = try {
+            run_all(base, profile_only)?
+            std.Result.Ok(())
+        } catch {
+            e => std.Result.Err(e),
+        }
+        match move res {
+            .Ok(()) => 0u8,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bench error: ${e.message()}")
+                1u8
+            },
+        }
+    }
+}

@@ -1,0 +1,122 @@
+namespace bloodwire
+
+/// Starts a Chrome DevTools performance trace (`page.tracing.start`).
+pub fn Page.tracing_start(
+    mut p: Page,
+    mut b: Browser,
+    opts: TracingOptions = TracingOptions {},
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if p.tracing_active {
+        fail Error.Protocol { method: "Tracing.start", code: -1i64, message: "Cannot start recording trace while already recording trace." }
+    }
+    let cats: Vec<str> = if opts.categories.is_empty() {
+        [
+            "-*",
+            "devtools.timeline",
+            "v8.execute",
+            "disabled-by-default-devtools.timeline",
+            "disabled-by-default-devtools.timeline.frame",
+            "toplevel",
+            "blink.console",
+            "blink.user_timing",
+            "latencyInfo",
+            "disabled-by-default-devtools.timeline.stack",
+            "disabled-by-default-v8.cpu_profiler",
+        ]
+    } else {
+        opts.categories.clone()
+    }
+    if opts.screenshots && !cats.contains("disabled-by-default-devtools.screenshot") {
+        cats.push("disabled-by-default-devtools.screenshot")
+    }
+
+    let inc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let exc: std.bytes.Bytes = std.bytes.Bytes.new()
+    inc.push_byte('[')
+    exc.push_byte('[')
+    let first_inc: bool = true
+    let first_exc: bool = true
+    for i in 0..cats.len() {
+        let c: str = cats[i].clone()
+        if c.starts_with("-") {
+            if !first_exc { exc.push_byte(',') }
+            first_exc = false
+            exc.push_str(json_str(c[1..c.len()]))
+        } else {
+            if !first_inc { inc.push_byte(',') }
+            first_inc = false
+            inc.push_str(json_str(c))
+        }
+    }
+    inc.push_byte(']')
+    exc.push_byte(']')
+    let inc_str: str = inc.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "invalid UTF-8 in tracing includedCategories at $at" },
+    }
+    let exc_str: str = exc.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "invalid UTF-8 in tracing excludedCategories at $at" },
+    }
+
+    let params: str = "{\"transferMode\":\"ReturnAsStream\",\"traceConfig\":{\"excludedCategories\":$exc_str,\"includedCategories\":$inc_str}}"
+    let _ = p.send(mut b, "Tracing.start", params)?
+    p.tracing_active = true
+    p.tracing_path = opts.path.clone()
+    p.tracing_stream = ""
+    p.tracing_complete = false
+    p.process_events(mut b)
+}
+
+/// Stops the active trace, writes it to `opts.path` if configured, and returns the raw JSON bytes.
+pub fn Page.tracing_stop(mut p: Page, mut b: Browser) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { Error }
+{
+    if !p.tracing_active {
+        fail Error.Protocol { method: "Tracing.end", code: -1i64, message: "Tracing is not active" }
+    }
+    let _ = p.send(mut b, "Tracing.end")?
+    p.process_events(mut b)
+
+    let deadline: u64 = deadline_from_ms(30_000u64)
+    while !p.tracing_complete {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            p.tracing_active = false
+            fail Error.Timeout { what: "Waiting for Tracing.tracingComplete timed out" }
+        }
+        let rem_ms: u64 = (deadline - now) / 1_000_000u64
+        let _ = b.conn.pump(std.num.min(std.num.max(rem_ms, 1u64), 250u64))?
+        p.process_events(mut b)
+    }
+    p.tracing_active = false
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64)
+    let handle: str = p.tracing_stream.clone()
+    if !handle.is_empty() {
+        let read_params: str = "{\"handle\":${json_str(handle)},\"size\":1048576}"
+        let close_params: str = "{\"handle\":${json_str(handle)}}"
+        let sid: Option<str> = Option.Some(p.session_id.clone())
+        loop {
+            let eof: bool = b.conn.send_io_read_into(sid, read_params, mut buf)?
+            if eof {
+                break
+            }
+        }
+        let _ = b.conn.send_no_wait(sid, "IO.close", close_params)?
+    }
+
+    let out: Vec<u8> = buf.into_vec()
+    if !p.tracing_path.is_empty() {
+        let target_path: str = p.tracing_path.clone()
+        std.sys.Fs.write(target_path, out) catch {
+            std.sys.IoError { .. } => fail Error.Io { message: "failed to write trace file to $target_path" },
+        }
+    }
+    p.tracing_path = ""
+    p.tracing_stream = ""
+    p.tracing_complete = false
+    out
+}

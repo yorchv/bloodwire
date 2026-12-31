@@ -1,0 +1,82 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/requestinterception.test.ts
+
+test "upstream interception: intercept continue, referer header, and POST 302 redirect" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let routes: Map<str, SpecRoute> = Map.new()
+        routes.insert("/rredirect", SpecRoute.Redirect { to: "/empty.html" })
+        with_spec_page(move routes) { prefix, mut b, mut p =>
+            p.set_intercept_policy(mut b, InterceptPolicy.ContinueAll {})?
+            let resp: Option<HttpResponse> = p.goto(mut b, "$prefix/one-style.html")?
+            let .Some(r) = resp else { fail Error.NotFound { message: "expected response" } }
+            assert r.status == 200i64
+
+            p.process_events(mut b)
+            let saw_html: bool = false
+            let saw_css_referer: bool = false
+            for pr in p.paused_requests {
+                if pr.url.ends_with("/one-style.html") && pr.method == "GET" {
+                    saw_html = true
+                }
+                if pr.url.ends_with("/one-style.css") {
+                    for h in pr.headers {
+                        let (k, v) = h
+                        if std.text.ascii_lower_str(k) == "referer" && v.contains("/one-style.html") {
+                            saw_css_referer = true
+                        }
+                    }
+                }
+            }
+            assert saw_html && saw_css_referer
+
+            // POST 302 redirect under interception
+            p.set_content(mut b, "<form action='/rredirect' method='post'><input type='hidden' name='foo' value='FOOBAR'/></form>")?
+            let _ = p.eval_selector(mut b, "form", "f => f.submit()")?
+            let _ = p.wait_for_navigation(mut b, WaitUntil.Load, 5_000u64)?
+            assert p.url() == "$prefix/empty.html"
+        }?
+    }
+}
+
+test "upstream interception: header manipulation across redirects and header removal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let routes: Map<str, SpecRoute> = Map.new()
+        routes.insert("/rrredirect", SpecRoute.Redirect { to: "/echo" })
+        routes.insert("/echo", SpecRoute.EchoHeaders)
+        with_spec_page(move routes) { prefix, mut b, mut p =>
+            p.set_extra_http_headers(mut b, [("X-Remove-Me", "secret")])?
+            p.set_intercept_policy(mut b, InterceptPolicy.ContinueAll {
+                extra_headers: [("foo", "bar")],
+                remove_headers: ["x-remove-me"],
+            })?
+            let _ = p.goto(mut b, "$prefix/rrredirect")?
+            let body: str = p.evaluate(mut b, "document.body.textContent")?.as_str() ?? ""
+            let lower: str = std.text.ascii_lower_str(body)
+            assert lower.contains("foo: bar")
+            assert !lower.contains("x-remove-me")
+        }?
+    }
+}
+
+test "upstream interception: abort Stylesheet and synthetic RespondSuffix" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            // Abort stylesheet on one-style.html (body background stays transparent, not pink)
+            p.set_intercept_policy(mut b, InterceptPolicy.AbortTypes { resource_types: ["Stylesheet"], reason: "BlockedByClient" })?
+            let _ = p.goto(mut b, "$prefix/one-style.html")?
+            let bg: str = p.evaluate(mut b, "getComputedStyle(document.body).backgroundColor")?.as_str() ?? ""
+            assert bg != "rgb(255, 192, 203)"
+
+            // Synthetic response
+            p.set_intercept_policy(mut b, InterceptPolicy.RespondSuffix {
+                url_suffix: "/empty.html",
+                status: 200i64,
+                content_type: "text/html",
+                body: "<h1>Intercepted!</h1>",
+            })?
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            assert (p.evaluate(mut b, "document.querySelector('h1').textContent")?.as_str() ?? "") == "Intercepted!"
+        }?
+    }
+}

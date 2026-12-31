@@ -1,0 +1,285 @@
+namespace bloodwire
+
+/// Removes a previously registered `evaluate_on_new_document` script (`page.removeScriptToEvaluateOnNewDocument`).
+pub fn Page.remove_script_to_evaluate_on_new_document(mut p: Page, mut b: Browser, identifier: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let _ = p.send(mut b, "Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${json_str(identifier)}}")?
+    p.process_events(mut b)
+}
+
+/// Returns runtime performance metrics matching Puppeteer's 15 standard keys (`page.metrics`).
+pub fn Page.metrics(mut p: Page, mut b: Browser) -> Map<str, f64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if !p.perf_enabled {
+        let _ = p.send(mut b, "Performance.enable")?
+        p.perf_enabled = true
+    }
+    let res: std.json.Value = p.send(mut b, "Performance.getMetrics")?
+    p.process_events(mut b)
+
+    let out: Map<str, f64> = Map.new()
+    if res.get_view("metrics") is .Some(mval) {
+        match mval {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item: view std.json.Value = items[i]
+                    let name: str = val_str(item, "name")
+                    if is_standard_metric(name) {
+                        let value: f64 = val_f64(item, "value", 0.0)
+                        out.insert(move name, value)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn is_standard_metric(name: str) -> bool {
+    match name {
+        "Timestamp" | "Documents" | "Frames" | "JSEventListeners" | "Nodes"
+        | "LayoutCount" | "RecalcStyleCount" | "LayoutDuration" | "RecalcStyleDuration"
+        | "ScriptDuration" | "TaskDuration" | "JSHeapUsedSize" | "JSHeapTotalSize"
+        | "DomContentLoaded" | "NavigationStart" => true,
+        _ => false,
+    }
+}
+
+/// Queries heap objects sharing `prototype_handle`'s prototype (`page.queryObjects`).
+pub fn Page.query_objects(mut p: Page, mut b: Browser, prototype_handle: RemoteObject) -> RemoteObject
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if prototype_handle.object_id.is_empty() {
+        fail Error.Evaluation { message: "Prototype JSHandle must not be referencing primitive value" }
+    }
+    let res: std.json.Value = p.send(
+        mut b,
+        "Runtime.queryObjects",
+        "{\"prototypeObjectId\":${json_str(prototype_handle.object_id)}}",
+    )?
+    p.process_events(mut b)
+    if res.get_view("objects") is .Some(obj) {
+        let val: std.json.Value = obj.get("value") catch { std.NotFound {} => std.json.Value.Null }
+        return RemoteObject {
+            kind: val_str(obj, "type"),
+            subtype: val_str(obj, "subtype"),
+            object_id: val_str(obj, "objectId"),
+            description: val_str(obj, "description"),
+            value: move val,
+        }
+    }
+    fail Error.Protocol { method: "Runtime.queryObjects", code: -1i64, message: "missing objects handle" }
+}
+
+/// Emulates network conditions (`page.emulateNetworkConditions`; `None` disables throttling).
+pub fn Page.emulate_network_conditions(mut p: Page, mut b: Browser, cond: Option<NetworkConditions>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let params: str = match cond {
+        .None => "{\"offline\":false,\"latency\":0,\"downloadThroughput\":-1,\"uploadThroughput\":-1}",
+        .Some(nc) => {
+            let off: str = if nc.offline { "true" } else { "false" }
+            let lat: str = std.text.show(nc.latency)
+            let dl: str = std.text.show(nc.download)
+            let ul: str = std.text.show(nc.upload)
+            "{\"offline\":$off,\"latency\":$lat,\"downloadThroughput\":$dl,\"uploadThroughput\":$ul}"
+        },
+    }
+    p.send_void(mut b, "Network.emulateNetworkConditions", params)?
+    p.process_events(mut b)
+}
+
+/// Emulates CPU throttling (`page.emulateCPUThrottling`; `None` disables throttling).
+pub fn Page.emulate_cpu_throttling(mut p: Page, mut b: Browser, factor: Option<f64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let rate: f64 = factor ?? 1.0
+    p.send_void(mut b, "Emulation.setCPUThrottlingRate", "{\"rate\":${std.text.show(rate)}}")?
+    p.process_events(mut b)
+}
+
+/// Emulates a vision deficiency (`page.emulateVisionDeficiency`).
+pub fn Page.emulate_vision_deficiency(mut p: Page, mut b: Browser, kind: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let valid: bool = match kind {
+        "none" | "achromatopsia" | "blurredVision" | "deuteranopia"
+        | "protanopia" | "tritanopia" | "reducedContrast" => true,
+        _ => false,
+    }
+    if !valid {
+        fail Error.Protocol {
+            method: "Emulation.setEmulatedVisionDeficiency",
+            code: -32602i64,
+            message: "Unsupported vision deficiency: $kind",
+        }
+    }
+    p.send_void(mut b, "Emulation.setEmulatedVisionDeficiency", "{\"type\":${json_str(kind)}}")?
+    p.process_events(mut b)
+}
+
+/// Emulates user idle / screen lock state (`page.emulateIdleState`; `None` clears override).
+pub fn Page.emulate_idle_state(mut p: Page, mut b: Browser, state: Option<IdleState>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    match state {
+        .Some(st) => {
+            let ua: str = if st.is_user_active { "true" } else { "false" }
+            let su: str = if st.is_screen_unlocked { "true" } else { "false" }
+            p.send_void(mut b, "Emulation.setIdleOverride", "{\"isUserActive\":$ua,\"isScreenUnlocked\":$su}")?
+        },
+        .None => {
+            p.send_void(mut b, "Emulation.clearIdleOverride")?
+        },
+    }
+    p.process_events(mut b)
+}
+
+/// Emulates a focused page (`page.emulateFocusedPage`).
+pub fn Page.emulate_focused_page(mut p: Page, mut b: Browser, enabled: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let en: str = if enabled { "true" } else { "false" }
+    p.send_void(mut b, "Emulation.setFocusEmulationEnabled", "{\"enabled\":$en}")?
+    p.process_events(mut b)
+}
+
+/// Waits for an HTTP request whose URL contains `url_substring` (`page.waitForRequest`).
+pub fn Page.wait_for_request(
+    mut p: Page,
+    mut b: Browser,
+    url_substring: str,
+    timeout_ms: u64 = 30_000u64,
+) -> HttpRequest
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+    loop {
+        p.process_events(mut b)
+        for i in 0..p.requests.len() {
+            if p.requests[i].url.contains(url_substring) {
+                return p.requests[i].clone()
+            }
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            fail Error.Timeout { what: "Waiting for request `$url_substring` timed out after ${timeout_ms}ms" }
+        }
+        let rem_ms: u64 = (deadline - now) / 1_000_000u64
+        let _ = b.conn.pump(std.num.min(std.num.max(rem_ms, 1u64), 50u64))?
+    }
+}
+
+/// Waits for an HTTP response whose URL contains `url_substring` (`page.waitForResponse`).
+pub fn Page.wait_for_response(
+    mut p: Page,
+    mut b: Browser,
+    url_substring: str,
+    timeout_ms: u64 = 30_000u64,
+) -> HttpResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+    loop {
+        p.process_events(mut b)
+        for i in 0..p.responses.len() {
+            if p.responses[i].url.contains(url_substring) {
+                return p.responses[i].clone()
+            }
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            fail Error.Timeout { what: "Waiting for response `$url_substring` timed out after ${timeout_ms}ms" }
+        }
+        let rem_ms: u64 = (deadline - now) / 1_000_000u64
+        let _ = b.conn.pump(std.num.min(std.num.max(rem_ms, 1u64), 50u64))?
+    }
+}
+
+/// Captures a V8 heap snapshot (`page.captureHeapSnapshot`), writing it to `path` if non-empty.
+pub fn Page.capture_heap_snapshot(
+    mut p: Page,
+    mut b: Browser,
+    path: str = "",
+) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { Error }
+{
+    if !path.is_empty() {
+        // Fail fast if output path cannot be opened/created before triggering V8 heap walk.
+        std.sys.Fs.write(path, []) catch {
+            std.sys.IoError { .. } => fail Error.Io { message: "ENOENT: cannot open heap snapshot path $path" },
+        }
+    }
+    b.conn.start_heap_capture()
+    let take_res: std.Result<std.json.Value, Error> = try {
+        std.Result.Ok(p.send(
+            mut b,
+            "HeapProfiler.takeHeapSnapshot",
+            "{\"reportProgress\":false,\"treatGlobalObjectsAsRoots\":true,\"captureNumericValue\":false}",
+            60_000u64,
+        )?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let bytes: Vec<u8> = b.conn.finish_heap_capture()
+    p.process_events(mut b)
+    if take_res is .Err(e) {
+        fail e
+    }
+    if !path.is_empty() {
+        std.sys.Fs.write(path, bytes) catch {
+            std.sys.IoError { .. } => fail Error.Io { message: "failed to write heap snapshot to $path" },
+        }
+    }
+    bytes
+}
+
+/// Waits for a frame whose URL contains `url_substring` (`page.waitForFrame`).
+pub fn Page.wait_for_frame(
+    mut p: Page,
+    mut b: Browser,
+    url_substring: str,
+    timeout_ms: u64 = 30_000u64,
+) -> Frame
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+    loop {
+        p.process_events(mut b)
+        if p.current_url.contains(url_substring) {
+            return Frame {
+                id: p.main_frame_id.clone(),
+                parent_id: "",
+                name: "",
+                url: p.current_url.clone(),
+                session_id: "",
+            }
+        }
+        for i in 0..p.child_frames.len() {
+            if p.child_frames[i].url.contains(url_substring) {
+                return p.child_frames[i].clone()
+            }
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            fail Error.Timeout { what: "Waiting for frame `$url_substring` timed out after ${timeout_ms}ms" }
+        }
+        let rem_ms: u64 = (deadline - now) / 1_000_000u64
+        let _ = b.conn.pump(std.num.min(std.num.max(rem_ms, 1u64), 50u64))?
+    }
+}

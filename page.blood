@@ -1,0 +1,2421 @@
+namespace bloodwire
+
+/// A single browser tab / target attached via a flattened CDP session.
+/// Methods take `mut b: Browser` so multiple Pages can coexist cleanly on one Browser
+/// without reference cycles or runtime locks.
+pub struct Page {
+    pub target_id: str,
+    pub session_id: str,
+    pub context_id: Option<str>,
+    pub main_frame_id: str,
+    pub current_url: str,
+    pub intercepting: bool,
+    /// Inflight network request IDs for network-idle tracking.
+    pub inflight: Vec<str>,
+    /// Observed events since last drain.
+    pub console_messages: Vec<ConsoleMessage>,
+    pub page_errors: Vec<PageError>,
+    pub requests: Vec<HttpRequest>,
+    pub responses: Vec<HttpResponse>,
+    pub paused_requests: Vec<PausedRequest>,
+    pub dialogs: Vec<DialogEvent>,
+    pub raw_events: Vec<CdpEvent>,
+    /// Persistent mouse cursor position, pressed mouse buttons, and held keyboard modifiers.
+    priv mouse_x: f64,
+    priv mouse_y: f64,
+    priv mouse_buttons: i64,
+    priv modifiers: i64,
+    /// Emulation state preserved across separate calls (`setViewport`, `emulateMediaType`, `emulateMediaFeatures`).
+    priv current_viewport: Option<Viewport>,
+    priv emulated_media: str,
+    priv emulated_features: Vec<(str, str)>,
+    /// Main-world `executionContextId` per `frameId` from `Runtime.executionContextCreated`.
+    priv frame_contexts: Map<str, i64>,
+    /// Auto-attached child targets: dedicated Web Workers and out-of-process iframes (OOPIFs).
+    priv workers_list: Vec<WebWorker>,
+    priv oopif_sessions: Vec<(str, str)>,
+    /// Navigation lifecycle flags reset before `goto`/`reload`.
+    priv expected_loader_id: str,
+    priv saw_frame_navigated: bool,
+    priv saw_same_doc_nav: bool,
+    priv saw_dom_content_loaded: bool,
+    priv saw_load: bool,
+    priv last_doc_response: Option<HttpResponse>,
+    /// Coverage state (`start_js_coverage` / `start_css_coverage`).
+    pub js_cov_enabled: bool,
+    pub js_cov_reset_on_nav: bool,
+    pub js_cov_report_anonymous: bool,
+    pub js_cov_scripts: Vec<(str, str)>,
+    pub css_cov_enabled: bool,
+    pub css_cov_reset_on_nav: bool,
+    pub css_cov_sheets: Vec<(str, str)>,
+    /// Tracing state (`tracing_start` / `tracing_stop`).
+    pub tracing_active: bool,
+    pub tracing_path: str,
+    pub tracing_stream: str,
+    pub tracing_complete: bool,
+    /// Touchscreen and drag-interception state.
+    pub touch_id_seq: i64,
+    pub active_touches: Vec<(i64, f64, f64)>,
+    pub drag_interception_enabled: bool,
+    pub last_drag_data_json: Option<str>,
+    /// Cached child frames updated from `Page.frameNavigated` / `Page.frameDetached`.
+    pub child_frames: Vec<Frame>,
+    /// Script identifiers registered by `Page.expose_function` (`name -> script_id`) so
+    /// `Page.remove_exposed_function` cleans them up via `Page.removeScriptToEvaluateOnNewDocument`.
+    priv exposed_script_ids: Map<str, str>,
+    /// Whether CDP `Performance.enable` has already been called on this Page.
+    pub perf_enabled: bool,
+}
+
+pub fn Page.new(target_id: str, session_id: str, context_id: Option<str>) -> Page {
+    Page {
+        target_id: target_id.clone(),
+        session_id: session_id.clone(),
+        context_id: context_id.clone(),
+        main_frame_id: "",
+        current_url: "about:blank",
+        intercepting: false,
+        inflight: [],
+        console_messages: [],
+        page_errors: [],
+        requests: [],
+        responses: [],
+        paused_requests: [],
+        dialogs: [],
+        raw_events: [],
+        mouse_x: 0.0,
+        mouse_y: 0.0,
+        mouse_buttons: 0i64,
+        modifiers: 0i64,
+        current_viewport: Option.None,
+        emulated_media: "",
+        emulated_features: [],
+        frame_contexts: Map.new(),
+        workers_list: [],
+        oopif_sessions: [],
+        expected_loader_id: "",
+        saw_frame_navigated: false,
+        saw_same_doc_nav: false,
+        saw_dom_content_loaded: false,
+        saw_load: false,
+        last_doc_response: Option.None,
+        js_cov_enabled: false,
+        js_cov_reset_on_nav: true,
+        js_cov_report_anonymous: false,
+        js_cov_scripts: [],
+        css_cov_enabled: false,
+        css_cov_reset_on_nav: true,
+        css_cov_sheets: [],
+        tracing_active: false,
+        tracing_path: "",
+        tracing_stream: "",
+        tracing_complete: false,
+        touch_id_seq: 0i64,
+        active_touches: [],
+        drag_interception_enabled: false,
+        last_drag_data_json: Option.None,
+        child_frames: [],
+        exposed_script_ids: Map.new(),
+        perf_enabled: false,
+    }
+}
+
+/// Returns current keyboard modifier bitmask for input dispatch.
+pub fn Page.current_modifiers(p: Page) -> i64 {
+    p.modifiers
+}
+
+/// Clears pressed mouse button tracking (e.g. after a drag drop completes).
+pub fn Page.clear_mouse_buttons(mut p: Page) {
+    p.mouse_buttons = 0i64
+}
+
+/// Looks up the default-world `executionContextId` for `frame_id`.
+pub fn Page.frame_context_id(p: Page, frame_id: str) -> Option<i64> {
+    p.frame_contexts.lookup(frame_id)
+}
+
+/// Returns the page's current URL.
+pub fn Page.url(p: Page) -> str {
+    p.current_url.clone()
+}
+
+/// Returns the last main-frame document response observed on this page.
+pub fn Page.last_response(p: Page) -> Option<HttpResponse> {
+    p.last_doc_response.clone()
+}
+
+/// Returns true if `DOMContentLoaded` or `load` has fired on the current navigation.
+pub fn Page.is_dom_ready(p: Page) -> bool {
+    p.saw_dom_content_loaded || p.saw_load
+}
+
+/// Sends a CDP command targeted at this Page's session.
+pub fn Page.send(
+    p: Page,
+    mut b: Browser,
+    method: str,
+    params_json: str = "{}",
+    timeout_ms: u64 = 30_000u64,
+) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    b.conn.send(Option.Some(p.session_id.clone()), method, params_json, timeout_ms)?
+}
+
+/// Sends a void CDP command targeted at this Page's session with zero JSON DOM parsing.
+pub fn Page.send_void(
+    p: Page,
+    mut b: Browser,
+    method: str,
+    params_json: str = "{}",
+    timeout_ms: u64 = 30_000u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    b.conn.send_void(Option.Some(p.session_id.clone()), method, params_json, timeout_ms)?
+}
+
+/// Drains queued CDP events from `b.conn` belonging to this Page without disturbing other sessions.
+pub fn Page.process_events(mut p: Page, mut b: Browser) {
+    let events: Vec<CdpEvent> = b.conn.drain_session_events(p.session_id, p.tracing_active)
+    for ev in move events {
+        p.handle_event(move ev)
+    }
+}
+
+priv fn Page.handle_event(mut p: Page, move ev: CdpEvent) {
+    let method: str = ev.method.clone()
+    match method {
+        "Page.frameNavigated" => {
+            let nav_type: str = val_str(ev.params, "type")
+            if ev.params.get_view("frame") is .Some(fr) {
+                let fid: str = val_str(fr, "id")
+                let parent: str = val_str(fr, "parentId")
+                let lid: str = val_str(fr, "loaderId")
+                if parent.is_empty() && (p.main_frame_id.is_empty() || fid == p.main_frame_id) {
+                    p.main_frame_id = fid
+                    let base_url: str = val_str(fr, "url", p.current_url)
+                    let frag: str = val_str(fr, "urlFragment")
+                    p.current_url = if !frag.is_empty() && !base_url.contains("#") {
+                        "$base_url$frag"
+                    } else {
+                        move base_url
+                    }
+                    if p.expected_loader_id.is_empty() || lid == p.expected_loader_id {
+                        p.saw_frame_navigated = true
+                        if nav_type == "BackForwardCacheRestore" {
+                            p.saw_dom_content_loaded = true
+                            p.saw_load = true
+                        }
+                    }
+                    if p.js_cov_enabled && p.js_cov_reset_on_nav {
+                        p.js_cov_scripts = []
+                    }
+                    if p.css_cov_enabled && p.css_cov_reset_on_nav {
+                        p.css_cov_sheets = []
+                    }
+                    p.child_frames = []
+                } else if !fid.is_empty() {
+                    let furl: str = val_str(fr, "url")
+                    let fname: str = val_str(fr, "name")
+                    p.child_frames.retain { cf => cf.id != fid }
+                    p.child_frames.push(Frame {
+                        id: move fid,
+                        parent_id: move parent,
+                        name: move fname,
+                        url: move furl,
+                        session_id: "",
+                    })
+                }
+            }
+        },
+        "Page.frameDetached" => {
+            let fid: str = val_str(ev.params, "frameId")
+            if !fid.is_empty() {
+                p.child_frames.retain { cf => cf.id != fid }
+            }
+        },
+        "Page.navigatedWithinDocument" => {
+            let fid: str = val_str(ev.params, "frameId")
+            if p.main_frame_id.is_empty() || fid == p.main_frame_id {
+                p.current_url = val_str(ev.params, "url", p.current_url)
+                p.saw_same_doc_nav = true
+            }
+        },
+        "Page.domContentEventFired" => {
+            if p.saw_frame_navigated {
+                p.saw_dom_content_loaded = true
+            }
+        },
+        "Page.loadEventFired" => {
+            if p.saw_frame_navigated {
+                p.saw_load = true
+            }
+        },
+        "Page.lifecycleEvent" => {
+            let fid: str = val_str(ev.params, "frameId")
+            let name: str = val_str(ev.params, "name")
+            let lid: str = val_str(ev.params, "loaderId")
+            let loader_matches: bool = if p.expected_loader_id.is_empty() {
+                p.saw_frame_navigated
+            } else {
+                lid == p.expected_loader_id
+            }
+            if (p.main_frame_id.is_empty() || fid == p.main_frame_id) && loader_matches {
+                if name == "DOMContentLoaded" {
+                    p.saw_dom_content_loaded = true
+                } else if name == "load" {
+                    p.saw_load = true
+                }
+            }
+        },
+        "Page.javascriptDialogOpening" => {
+            p.dialogs.push(DialogEvent {
+                kind: val_str(ev.params, "type"),
+                message: val_str(ev.params, "message"),
+                default_value: val_str(ev.params, "defaultPrompt"),
+                url: val_str(ev.params, "url"),
+            })
+        },
+        "Network.requestWillBeSent" => {
+            let rid: str = val_str(ev.params, "requestId")
+            if !rid.is_empty() && !p.inflight.contains(rid) {
+                p.inflight.push(rid.clone())
+            }
+            let rtype: str = val_str(ev.params, "type")
+            let fid: str = val_str(ev.params, "frameId")
+            let url: str = if ev.params.get_view("request") is .Some(req) {
+                val_str(req, "url")
+            } else { "" }
+            let rmethod: str = if ev.params.get_view("request") is .Some(req) {
+                val_str(req, "method", "GET")
+            } else { "GET" }
+            let headers: Vec<(str, str)> = if ev.params.get_view("request") is .Some(req) {
+                val_headers(req, "headers")
+            } else { [] }
+            if p.requests.len() >= 512u64 {
+                p.requests.clear()
+            }
+            p.requests.push(HttpRequest {
+                request_id: move rid,
+                url: move url,
+                method: move rmethod,
+                resource_type: move rtype,
+                frame_id: move fid,
+                is_navigation: val_str(ev.params, "type") == "Document",
+                headers: move headers,
+            })
+        },
+        "Network.responseReceived" => {
+            let rid: str = val_str(ev.params, "requestId")
+            let fid: str = val_str(ev.params, "frameId")
+            let rtype: str = val_str(ev.params, "type")
+            if ev.params.get_view("response") is .Some(resp) {
+                let hr: HttpResponse = HttpResponse {
+                    request_id: move rid,
+                    url: val_str(resp, "url"),
+                    status: val_i64(resp, "status", 0i64),
+                    status_text: val_str(resp, "statusText"),
+                    mime_type: val_str(resp, "mimeType"),
+                    frame_id: fid.clone(),
+                    headers: val_headers(resp, "headers"),
+                }
+                if rtype == "Document" && (p.main_frame_id.is_empty() || fid == p.main_frame_id) {
+                    p.last_doc_response = Option.Some(hr.clone())
+                }
+                if p.responses.len() >= 512u64 {
+                    p.responses.clear()
+                }
+                p.responses.push(move hr)
+            }
+        },
+        "Network.loadingFinished" | "Network.loadingFailed" | "Network.requestServedFromCache" => {
+            let rid: str = val_str(ev.params, "requestId")
+            p.inflight.retain { x => x != rid }
+        },
+        "Fetch.requestPaused" => {
+            let fetch_id: str = val_str(ev.params, "requestId")
+            let net_id: str = val_str(ev.params, "networkId")
+            let rtype: str = val_str(ev.params, "resourceType")
+            let fid: str = val_str(ev.params, "frameId")
+            let url: str = if ev.params.get_view("request") is .Some(req) {
+                val_str(req, "url")
+            } else { "" }
+            let rmethod: str = if ev.params.get_view("request") is .Some(req) {
+                val_str(req, "method", "GET")
+            } else { "GET" }
+            let headers: Vec<(str, str)> = if ev.params.get_view("request") is .Some(req) {
+                val_headers(req, "headers")
+            } else { [] }
+            p.paused_requests.push(PausedRequest {
+                fetch_id: move fetch_id,
+                request_id: move net_id,
+                url: move url,
+                method: move rmethod,
+                resource_type: move rtype,
+                frame_id: move fid,
+                headers: move headers,
+            })
+        },
+        "Runtime.executionContextCreated" => {
+            if ev.params.get_view("context") is .Some(ctx) {
+                let cid: i64 = val_i64(ctx, "id", 0i64)
+                if ctx.get_view("auxData") is .Some(aux) {
+                    if val_bool(aux, "isDefault", false) {
+                        let fid: str = val_str(aux, "frameId")
+                        if !fid.is_empty() && cid > 0i64 {
+                            p.frame_contexts.insert(move fid, cid)
+                        }
+                    }
+                }
+            }
+        },
+        "Runtime.executionContextsCleared" => {
+            p.frame_contexts = Map.new()
+        },
+        "Debugger.scriptParsed" => {
+            if p.js_cov_enabled {
+                let sid: str = val_str(ev.params, "scriptId")
+                let url: str = val_str(ev.params, "url")
+                let ignore_internal: bool = url.starts_with("pptr:")
+                    || url.starts_with("bloodwire:")
+                    || url.starts_with("__puppeteer_evaluation_script__")
+                if !sid.is_empty() && !ignore_internal && (!url.is_empty() || p.js_cov_report_anonymous) {
+                    p.js_cov_scripts.push((move sid, move url))
+                }
+            }
+        },
+        "CSS.styleSheetAdded" => {
+            if p.css_cov_enabled {
+                if ev.params.get_view("header") is .Some(hdr) {
+                    let sid: str = val_str(hdr, "styleSheetId")
+                    let url: str = val_str(hdr, "sourceURL")
+                    if !sid.is_empty() && !url.is_empty() {
+                        p.css_cov_sheets.push((move sid, move url))
+                    }
+                }
+            }
+        },
+        "Tracing.tracingComplete" => {
+            p.tracing_stream = val_str(ev.params, "stream")
+            p.tracing_complete = true
+        },
+        "Input.dragIntercepted" => {
+            if ev.params.get_view("data") is .Some(d) {
+                p.last_drag_data_json = Option.Some(std.json.Value.encode(d))
+            }
+        },
+        "Target.attachedToTarget" => {
+            let child_sid: str = val_str(ev.params, "sessionId")
+            if ev.params.get_view("targetInfo") is .Some(info) {
+                let kind: str = val_str(info, "type")
+                let tid: str = val_str(info, "targetId")
+                let url: str = val_str(info, "url")
+                if kind == "worker" && !child_sid.is_empty() {
+                    p.workers_list.push(WebWorker {
+                        target_id: move tid,
+                        session_id: move child_sid,
+                        url: move url,
+                    })
+                } else if kind == "iframe" && !child_sid.is_empty() {
+                    p.oopif_sessions.push((move tid, move child_sid))
+                }
+            }
+        },
+        "Target.detachedFromTarget" => {
+            let child_sid: str = val_str(ev.params, "sessionId")
+            p.workers_list.retain { w => w.session_id != child_sid }
+            p.oopif_sessions.retain { pair =>
+                let (_, s) = pair
+                s != child_sid
+            }
+        },
+        "Runtime.consoleAPICalled" => {
+            let kind: str = val_str(ev.params, "type", "log")
+            let (text, args_count) = format_console_args(ev.params)
+            p.console_messages.push(ConsoleMessage { kind: move kind, text: move text, args_count })
+        },
+        "Runtime.exceptionThrown" => {
+            let text: str = format_exception(ev.params)
+            p.page_errors.push(PageError { text: move text })
+        },
+        _ => (),
+    }
+    if p.raw_events.len() >= 1024u64 {
+        p.raw_events.clear()
+    }
+    p.raw_events.push(move ev)
+}
+
+/// Navigates the page to `url` and waits according to `wait_until`.
+pub fn Page.goto(
+    mut p: Page,
+    mut b: Browser,
+    url: str,
+    wait_until: WaitUntil = WaitUntil.Load,
+    timeout_ms: u64 = 30_000u64,
+) -> Option<HttpResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    // Drain any stale lifecycle events from prior navigations before starting a new one.
+    p.process_events(mut b)
+    p.expected_loader_id = ""
+    p.saw_frame_navigated = false
+    p.saw_same_doc_nav = false
+    p.saw_dom_content_loaded = false
+    p.saw_load = false
+    p.last_doc_response = Option.None
+
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+    let params: str = "{\"url\":${json_str(url)}}"
+    let nav: std.json.Value = p.send(mut b, "Page.navigate", params, timeout_ms) catch {
+        e => {
+            if e.is_timeout() {
+                fail Error.Timeout { what: "Navigation timeout of $timeout_ms ms exceeded" }
+            }
+            fail e
+        },
+    }
+    let error_text: str = val_str(nav, "errorText")
+    if !error_text.is_empty() {
+        p.process_events(mut b)
+        fail Error.Navigation { message: "$error_text at $url" }
+    }
+    let loader_id: str = val_str(nav, "loaderId")
+    if loader_id.is_empty() {
+        // Same-document navigation (e.g. #hash change): wait until `Page.navigatedWithinDocument`.
+        loop {
+            p.process_events(mut b)
+            if p.saw_same_doc_nav || p.current_url == url {
+                break
+            }
+            let now: u64 = std.sys.Clock.now()
+            if now >= deadline {
+                break
+            }
+            let step_ms: u64 = std.num.min((deadline - now) / 1_000_000u64 + 1u64, 50u64)
+            let _ = b.conn.pump(step_ms)?
+        }
+        return Option.None
+    }
+    p.expected_loader_id = loader_id
+    p.process_events(mut b)
+    p.wait_for_navigation_condition(mut b, wait_until, deadline, timeout_ms)?
+    p.last_doc_response.clone()
+}
+
+/// Waits for an already-triggered navigation (full document load or same-document fragment
+/// navigation) to complete before `timeout_ms`.
+pub fn Page.wait_for_navigation(
+    mut p: Page,
+    mut b: Browser,
+    wait_until: WaitUntil = WaitUntil.Load,
+    timeout_ms: u64 = 30_000u64,
+) -> Option<HttpResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+    p.expected_loader_id = ""
+    p.saw_frame_navigated = false
+    p.saw_dom_content_loaded = false
+    p.saw_load = false
+    loop {
+        p.process_events(mut b)
+        if p.saw_same_doc_nav {
+            p.saw_same_doc_nav = false
+            return Option.None
+        }
+        let ready: bool = match wait_until {
+            .Commit => p.saw_frame_navigated,
+            .DomContentLoaded => p.saw_dom_content_loaded || p.saw_load,
+            .Load => p.saw_load,
+            .NetworkIdle0 | .NetworkIdle2 => p.saw_load,
+        }
+        if ready {
+            break
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            fail Error.Timeout { what: "Navigation timeout of $timeout_ms ms exceeded" }
+        }
+        let step_ms: u64 = std.num.min((deadline - now) / 1_000_000u64 + 1u64, 100u64)
+        let _ = b.conn.pump(step_ms)?
+    }
+    match wait_until {
+        .NetworkIdle0 => p.wait_for_network_idle(mut b, 500u64, 0u64, remaining_ms(deadline))?,
+        .NetworkIdle2 => p.wait_for_network_idle(mut b, 500u64, 2u64, remaining_ms(deadline))?,
+        _ => (),
+    }
+    p.last_doc_response.clone()
+}
+
+/// Reloads the page and waits according to `wait_until`.
+pub fn Page.reload(
+    mut p: Page,
+    mut b: Browser,
+    wait_until: WaitUntil = WaitUntil.Load,
+    timeout_ms: u64 = 30_000u64,
+) -> Option<HttpResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    p.process_events(mut b)
+    p.expected_loader_id = ""
+    p.saw_frame_navigated = false
+    p.saw_dom_content_loaded = false
+    p.saw_load = false
+    p.last_doc_response = Option.None
+
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+    let _ = p.send(mut b, "Page.reload", "{}", timeout_ms)?
+    p.process_events(mut b)
+    p.wait_for_navigation_condition(mut b, wait_until, deadline, timeout_ms)?
+    p.last_doc_response.clone()
+}
+
+priv fn Page.wait_for_navigation_condition(
+    mut p: Page,
+    mut b: Browser,
+    wait_until: WaitUntil,
+    deadline: u64,
+    timeout_ms: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if wait_until is .Commit {
+        return ()
+    }
+    loop {
+        p.process_events(mut b)
+        let ready: bool = match wait_until {
+            .Commit => true,
+            .DomContentLoaded => p.saw_dom_content_loaded || p.saw_load,
+            .Load => p.saw_load,
+            .NetworkIdle0 | .NetworkIdle2 => p.saw_load,
+        }
+        if ready {
+            break
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            fail Error.Timeout { what: "Navigation timeout of $timeout_ms ms exceeded" }
+        }
+        let step_ms: u64 = std.num.min((deadline - now) / 1_000_000u64 + 1u64, 100u64)
+        let _ = b.conn.pump(step_ms)?
+    }
+    match wait_until {
+        .NetworkIdle0 => {
+            let rem_ms: u64 = remaining_ms(deadline)
+            p.wait_for_network_idle(mut b, 500u64, 0u64, rem_ms)?
+        },
+        .NetworkIdle2 => {
+            let rem_ms: u64 = remaining_ms(deadline)
+            p.wait_for_network_idle(mut b, 500u64, 2u64, rem_ms)?
+        },
+        _ => (),
+    }
+}
+
+/// Waits until inflight network requests stay `<= concurrency` for `idle_ms` milliseconds.
+pub fn Page.wait_for_network_idle(
+    mut p: Page,
+    mut b: Browser,
+    idle_ms: u64 = 500u64,
+    concurrency: u64 = 0u64,
+    timeout_ms: u64 = 30_000u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+    let idle_ns: u64 = idle_ms * 1_000_000u64
+    let idle_since: u64 = if p.inflight.len() <= concurrency { std.sys.Clock.now() } else { 0u64 }
+
+    loop {
+        p.process_events(mut b)
+        let now: u64 = std.sys.Clock.now()
+        if p.inflight.len() <= concurrency {
+            if idle_since == 0u64 {
+                idle_since = now
+            }
+            if now - idle_since >= idle_ns {
+                return ()
+            }
+        } else {
+            idle_since = 0u64
+        }
+        if now >= deadline {
+            fail Error.Timeout { what: "waitForNetworkIdle timed out (${p.inflight.len()} inflight)" }
+        }
+        let wait_ms: u64 = std.num.min(remaining_ms(deadline), 50u64)
+        let _ = b.conn.pump(wait_ms)?
+    }
+}
+
+/// Sets the viewport dimensions (`Emulation.setDeviceMetricsOverride`).
+pub fn Page.set_viewport(mut p: Page, mut b: Browser, width: i64, height: i64, device_scale_factor: f64 = 1.0)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    p.set_viewport_options(mut b, Viewport { width, height, device_scale_factor })?
+}
+
+/// Sets extra HTTP headers sent on every request (`Network.setExtraHTTPHeaders`).
+pub fn Page.set_extra_http_headers(mut p: Page, mut b: Browser, headers: [(str, str)])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("{\"headers\":{")
+    for i in 0..headers.len() {
+        if i > 0u64 {
+            buf.push_byte(',')
+        }
+        let (k, v) = headers[i]
+        buf.push_str(json_str(k))
+        buf.push_byte(':')
+        buf.push_str(json_str(v))
+    }
+    buf.push_str("}}")
+    let params: str = buf.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "invalid UTF-8 in headers at $at" },
+    }
+    let _ = p.send(mut b, "Network.setExtraHTTPHeaders", params)?
+    p.process_events(mut b)
+}
+
+/// Evaluates a JavaScript expression in the page's main world, awaiting promises and returning JSON by value.
+pub fn Page.evaluate(
+    mut p: Page,
+    mut b: Browser,
+    expression: str,
+    timeout_ms: u64 = 30_000u64,
+) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let tagged: str = "$expression\n//# sourceURL=pptr:evaluate\n"
+    let params: str = "{\"expression\":${json_str(tagged)},\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true}"
+    let res: std.json.Value = p.send(mut b, "Runtime.evaluate", params, timeout_ms) catch {
+        e => fail normalize_eval_error(move e),
+    }
+    p.process_events(mut b)
+    if res.get_view("exceptionDetails") is .Some(ex) {
+        fail Error.Evaluation { message: format_exception_details(ex) }
+    }
+    if res.get_view("result") is .Some(obj) {
+        let val: std.json.Value = obj.get("value") catch {
+            std.NotFound {} => std.json.Value.Null,
+        }
+        return val
+    }
+    std.json.Value.Null
+}
+
+/// Evaluates a JavaScript expression returning a `RemoteObject` handle (not serialized by value).
+pub fn Page.evaluate_handle(
+    mut p: Page,
+    mut b: Browser,
+    expression: str,
+    timeout_ms: u64 = 30_000u64,
+) -> RemoteObject
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let tagged: str = "$expression\n//# sourceURL=pptr:evaluate\n"
+    let params: str = "{\"expression\":${json_str(tagged)},\"returnByValue\":false,\"awaitPromise\":true,\"userGesture\":true}"
+    let res: std.json.Value = p.send(mut b, "Runtime.evaluate", params, timeout_ms) catch {
+        e => fail normalize_eval_error(move e),
+    }
+    p.process_events(mut b)
+    if res.get_view("exceptionDetails") is .Some(ex) {
+        fail Error.Evaluation { message: format_exception_details(ex) }
+    }
+    if res.get_view("result") is .Some(obj) {
+        let val: std.json.Value = obj.get("value") catch {
+            std.NotFound {} => std.json.Value.Null,
+        }
+        return RemoteObject {
+            kind: val_str(obj, "type"),
+            subtype: val_str(obj, "subtype"),
+            object_id: val_str(obj, "objectId"),
+            description: val_str(obj, "description"),
+            value: move val,
+        }
+    }
+    RemoteObject {
+        kind: "undefined",
+        subtype: "",
+        object_id: "",
+        description: "",
+        value: std.json.Value.Null,
+    }
+}
+
+/// Calls a JS function declaration with raw JSON arguments: `(fn_decl)(arg0, arg1, ...)`.
+pub fn Page.call_function(
+    mut p: Page,
+    mut b: Browser,
+    fn_decl: str,
+    args_json: [str],
+    timeout_ms: u64 = 30_000u64,
+) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_byte('(')
+    buf.push_str(fn_decl)
+    buf.push_str(")(")
+    for i in 0..args_json.len() {
+        if i > 0u64 {
+            buf.push_byte(',')
+        }
+        buf.push_str(args_json[i])
+    }
+    buf.push_byte(')')
+    let expr: str = buf.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "invalid UTF-8 in call_function at $at" },
+    }
+    p.evaluate(mut b, expr, timeout_ms)?
+}
+
+/// Adds a script to be evaluated on every new document (`Page.addScriptToEvaluateOnNewDocument`).
+pub fn Page.evaluate_on_new_document(mut p: Page, mut b: Browser, source: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let params: str = "{\"source\":${json_str(source)}}"
+    let res: std.json.Value = p.send(mut b, "Page.addScriptToEvaluateOnNewDocument", params)?
+    p.process_events(mut b)
+    val_str(res, "identifier")
+}
+
+/// Captures a screenshot and returns the base64-encoded image string.
+pub fn Page.screenshot(
+    mut p: Page,
+    mut b: Browser,
+    opts: ScreenshotOptions = ScreenshotOptions {},
+) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if opts.omit_background {
+        let _ = p.send(mut b, "Emulation.setDefaultBackgroundColorOverride", "{\"color\":{\"r\":0,\"g\":0,\"b\":0,\"a\":0}}")?
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_byte('{')
+    let first: bool = true
+    push_field(mut buf, mut first, "format", json_str(opts.format))
+    push_field(mut buf, mut first, "fromSurface", "true")
+    if opts.clip is .Some(c) {
+        let clip_json: str = "{\"x\":${std.text.show(c.x)},\"y\":${std.text.show(c.y)},\"width\":${std.text.show(c.width)},\"height\":${std.text.show(c.height)},\"scale\":${std.text.show(c.scale)}}"
+        push_field(mut buf, mut first, "clip", clip_json)
+        if opts.capture_beyond_viewport {
+            push_field(mut buf, mut first, "captureBeyondViewport", "true")
+        }
+    } else if opts.full_page {
+        push_field(mut buf, mut first, "captureBeyondViewport", "true")
+    }
+    if opts.quality > 0u64 {
+        push_field(mut buf, mut first, "quality", std.text.show(opts.quality))
+    }
+    if opts.optimize_for_speed {
+        push_field(mut buf, mut first, "optimizeForSpeed", "true")
+    }
+    buf.push_byte('}')
+    let params: str = buf.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "invalid UTF-8 in CDP params at $at" },
+    }
+    let shot_res: std.Result<str, Error> = try {
+        std.Result.Ok(b.conn.send_str_field(
+            Option.Some(p.session_id.clone()),
+            "Page.captureScreenshot",
+            params,
+            "data",
+            opts.timeout_ms,
+        )?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    if opts.omit_background {
+        let _ = p.send(mut b, "Emulation.setDefaultBackgroundColorOverride", "{}") catch {
+            Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => std.json.Value.Null,
+        }
+    }
+    p.process_events(mut b)
+    match move shot_res {
+        .Ok(data) => move data,
+        .Err(e) => fail e,
+    }
+}
+
+/// Brings the page to the front (`Page.bringToFront`).
+pub fn Page.bring_to_front(mut p: Page, mut b: Browser)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let _ = p.send(mut b, "Page.bringToFront")?
+    p.process_events(mut b)
+}
+
+/// Returns the full HTML of the document (`document.documentElement.outerHTML`).
+pub fn Page.content(mut p: Page, mut b: Browser) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let v: std.json.Value = p.evaluate(mut b, "document.documentElement ? document.documentElement.outerHTML : ''")?
+    v.as_str() ?? ""
+}
+
+/// Returns `document.title`.
+pub fn Page.title(mut p: Page, mut b: Browser) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let v: std.json.Value = p.evaluate(mut b, "document.title")?
+    v.as_str() ?? ""
+}
+
+/// Polls `expression` until it returns a truthy JSON value (not null, false, 0, or "").
+/// Survives execution context destruction during navigations/reloads until `timeout_ms`.
+pub fn Page.wait_for_function(
+    mut p: Page,
+    mut b: Browser,
+    expression: str,
+    timeout_ms: u64 = 30_000u64,
+    poll_ms: u64 = 100u64,
+) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+    loop {
+        let rem: u64 = remaining_ms(deadline)
+        let eval_res: std.Result<std.json.Value, Error> = try {
+            std.Result.Ok(p.evaluate(mut b, expression, rem)?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        match move eval_res {
+            .Ok(val) => {
+                if is_truthy(val) {
+                    return val
+                }
+            },
+            .Err(err) => {
+                if !err.is_stale() {
+                    fail err
+                }
+            },
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail Error.Timeout { what: "waitForFunction timed out" }
+        }
+        let step: u64 = std.num.min(remaining_ms(deadline), poll_ms)
+        let _ = b.conn.pump(step)?
+    }
+}
+
+/// Waits until `document.querySelector(selector)` is non-null.
+pub fn Page.wait_for_selector(
+    mut p: Page,
+    mut b: Browser,
+    selector: str,
+    timeout_ms: u64 = 30_000u64,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let expr: str = "Boolean(document.querySelector(${json_str(selector)}))"
+    let _ = p.wait_for_function(mut b, expr, timeout_ms, 50u64)?
+    true
+}
+
+/// Clicks at viewport coordinates `(x, y)` using batched `Input.dispatchMouseEvent` (1 syscall, 1 RTT).
+pub fn Page.mouse_click(mut p: Page, mut b: Browser, x: f64, y: f64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    p.mouse_click_with(mut b, x, y, ClickOptions {})?
+}
+
+pub fn Page.mouse_click_with(mut p: Page, mut b: Browser, x: f64, y: f64, opts: ClickOptions)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    p.mouse_x = x
+    p.mouse_y = y
+    let xs: str = std.text.show(x)
+    let ys: str = std.text.show(y)
+    let btn: str = json_str(opts.button)
+    let btn_mask: i64 = mouse_button_mask(opts.button)
+    let mods: i64 = p.modifiers
+    let sid: Option<str> = Option.Some(p.session_id.clone())
+    let _ = b.conn.queue(sid, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":$xs,\"y\":$ys,\"modifiers\":$mods,\"buttons\":${p.mouse_buttons}}")?
+    let count: i64 = std.num.max(1i64, opts.count)
+    let last: u64 = 0u64
+    let i: i64 = 1i64
+    while i <= count {
+        let down_buttons: i64 = p.mouse_buttons | btn_mask
+        let _ = b.conn.queue(sid, "Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":$xs,\"y\":$ys,\"button\":$btn,\"buttons\":$down_buttons,\"clickCount\":$i,\"modifiers\":$mods}")?
+        last = b.conn.queue(sid, "Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"x\":$xs,\"y\":$ys,\"button\":$btn,\"buttons\":${p.mouse_buttons},\"clickCount\":$i,\"modifiers\":$mods}")?
+        i += 1i64
+    }
+    b.conn.flush(30_000u64)?
+    let _ = b.conn.wait_for_id(last, "Input.dispatchMouseEvent", 30_000u64)?
+    p.process_events(mut b)
+}
+
+/// Clicks the center of the first element matching `selector` (scrolling it into view first).
+/// Uses pure CDP DOM queries so it works even with JavaScript disabled or `delete window.Node`.
+pub fn Page.click(mut p: Page, mut b: Browser, selector: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    p.click_with(mut b, selector, ClickOptions {})?
+}
+
+/// Inserts text directly (`Input.insertText`), great for Unicode and fast typing.
+pub fn Page.keyboard_insert_text(mut p: Page, mut b: Browser, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let params: str = "{\"text\":${json_str(text)}}"
+    let _ = p.send(mut b, "Input.insertText", params)?
+    p.process_events(mut b)
+}
+
+/// Types `text` character-by-character using batched `Input.dispatchKeyEvent` (1 single
+/// socket flush + 1 round-trip for the entire string while firing every key event in order).
+pub fn Page.keyboard_type(mut p: Page, mut b: Browser, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let sid: Option<str> = Option.Some(p.session_id.clone())
+    let last_id: u64 = 0u64
+    for ch in text.chars() {
+        let cp: u32 = ch
+        let s: str = char_to_str(cp)
+        let _ = b.conn.queue(sid, "Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"text\":${json_str(s)},\"unmodifiedText\":${json_str(s)},\"key\":${json_str(s)}}")?
+        last_id = b.conn.queue(sid, "Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":${json_str(s)}}")?
+    }
+    if last_id > 0u64 {
+        b.conn.flush(30_000u64)?
+        let _ = b.conn.wait_for_id(last_id, "Input.dispatchKeyEvent", 30_000u64)?
+    }
+    p.process_events(mut b)
+}
+
+/// Presses a named key (`"Enter"`, `"Tab"`, `"Escape"`, `"Backspace"`, `"ArrowDown"`, `"Space"`, etc.) in 1 syscall + 1 RTT.
+pub fn Page.keyboard_press(mut p: Page, mut b: Browser, key: str, modifiers: i64 = 0i64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let (dom_key, code, vk, text) = key_definition(key)
+    let eff_mods: i64 = modifiers | p.modifiers
+    let down: str = if text.is_empty() {
+        "{\"type\":\"rawKeyDown\",\"key\":${json_str(dom_key)},\"code\":${json_str(code)},\"windowsVirtualKeyCode\":$vk,\"modifiers\":$eff_mods}"
+    } else {
+        "{\"type\":\"keyDown\",\"key\":${json_str(dom_key)},\"code\":${json_str(code)},\"text\":${json_str(text)},\"unmodifiedText\":${json_str(text)},\"windowsVirtualKeyCode\":$vk,\"modifiers\":$eff_mods}"
+    }
+    let up: str = "{\"type\":\"keyUp\",\"key\":${json_str(dom_key)},\"code\":${json_str(code)},\"windowsVirtualKeyCode\":$vk,\"modifiers\":$eff_mods}"
+    let sid: Option<str> = Option.Some(p.session_id.clone())
+    let _ = b.conn.queue(sid, "Input.dispatchKeyEvent", down)?
+    let last_id: u64 = b.conn.queue(sid, "Input.dispatchKeyEvent", up)?
+    b.conn.flush(30_000u64)?
+    b.conn.wait_for_id_void(last_id, "Input.dispatchKeyEvent", 30_000u64)?
+    p.process_events(mut b)
+}
+
+/// Sets files on an `<input type="file">` given its `RemoteObject.object_id`.
+pub fn Page.set_file_input_files(mut p: Page, mut b: Browser, object_id: str, files: [str])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("{\"objectId\":")
+    buf.push_str(json_str(object_id))
+    buf.push_str(",\"files\":[")
+    for i in 0..files.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        buf.push_str(json_str(files[i]))
+    }
+    buf.push_str("]}")
+    let params: str = buf.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "invalid UTF-8 in CDP params at $at" },
+    }
+    let _ = p.send(mut b, "DOM.setFileInputFiles", params)?
+    p.process_events(mut b)
+}
+
+/// Releases a remote JS object handle (`Runtime.releaseObject`, fire-and-forget FIFO).
+pub fn Page.release_object(mut p: Page, mut b: Browser, object_id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if object_id.is_empty() { return () }
+    let params: str = "{\"objectId\":${json_str(object_id)}}"
+    let _ = b.conn.send_no_wait(Option.Some(p.session_id.clone()), "Runtime.releaseObject", params)?
+}
+
+/// Enables CDP `Fetch` interception with declarative static routes answered immediately
+/// inside the CDP transport pump (prevents deadlocks during navigation/screenshot/evaluate).
+pub fn Page.set_fetch_routes(mut p: Page, mut b: Browser, move routes: FetchRoutes)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    b.conn.set_fetch_routes(p.session_id, move routes)
+    p.set_request_interception(mut b, true)?
+}
+
+/// Enables or disables CDP `Fetch` request interception.
+pub fn Page.set_request_interception(mut p: Page, mut b: Browser, enabled: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if enabled {
+        let _ = p.send(mut b, "Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*\"}]}")?
+        p.intercepting = true
+    } else {
+        let _ = p.send(mut b, "Fetch.disable")?
+        p.intercepting = false
+    }
+    p.process_events(mut b)
+}
+
+/// Continues a paused intercepted request (`Fetch.continueRequest`).
+pub fn Page.continue_request(mut p: Page, mut b: Browser, fetch_id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let params: str = "{\"requestId\":${json_str(fetch_id)}}"
+    let _ = b.conn.send_no_wait(Option.Some(p.session_id.clone()), "Fetch.continueRequest", params)?
+}
+
+/// Fulfills a paused intercepted request with a synthetic response (`Fetch.fulfillRequest`).
+pub fn Page.fulfill_request(
+    mut p: Page,
+    mut b: Browser,
+    fetch_id: str,
+    status: i64,
+    headers: [(str, str)],
+    body_bytes: [u8],
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let b64: str = std.enc.base64_str(body_bytes, std.enc.Base64.Standard)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("{\"requestId\":")
+    buf.push_str(json_str(fetch_id))
+    buf.push_str(",\"responseCode\":")
+    buf.push_i64(status)
+    buf.push_str(",\"responseHeaders\":[")
+    for i in 0..headers.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let (k, v) = headers[i]
+        buf.push_str("{\"name\":")
+        buf.push_str(json_str(k))
+        buf.push_str(",\"value\":")
+        buf.push_str(json_str(v))
+        buf.push_byte('}')
+    }
+    buf.push_str("],\"body\":")
+    buf.push_str(json_str(b64))
+    buf.push_byte('}')
+    let params: str = buf.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "invalid UTF-8 in CDP params at $at" },
+    }
+    let _ = b.conn.send_no_wait(Option.Some(p.session_id.clone()), "Fetch.fulfillRequest", params)?
+}
+
+/// Fails a paused intercepted request (`Fetch.failRequest`, e.g. `"Aborted"` or `"BlockedByClient"`).
+pub fn Page.fail_request(mut p: Page, mut b: Browser, fetch_id: str, reason: str = "BlockedByClient")
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let params: str = "{\"requestId\":${json_str(fetch_id)},\"errorReason\":${json_str(reason)}}"
+    let _ = b.conn.send_no_wait(Option.Some(p.session_id.clone()), "Fetch.failRequest", params)?
+}
+
+/// Enables the CDP Debugger domain with all pauses skipped (batched in 1 syscall + 1 RTT).
+pub fn Page.enable_debugger(mut p: Page, mut b: Browser)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let sid: Option<str> = Option.Some(p.session_id.clone())
+    let _ = b.conn.queue(sid, "Debugger.enable", "{\"maxScriptsCacheSize\":0}")?
+    let last: u64 = b.conn.queue(sid, "Debugger.setSkipAllPauses", "{\"skip\":true}")?
+    b.conn.flush(30_000u64)?
+    let _ = b.conn.wait_for_id(last, "Debugger.setSkipAllPauses", 30_000u64)?
+    p.process_events(mut b)
+}
+
+/// Returns the full DOM document tree (`DOM.getDocument`).
+pub fn Page.dom_document(mut p: Page, mut b: Browser, depth: i64 = -1i64, pierce: bool = true) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let p_str: str = if pierce { "true" } else { "false" }
+    let params: str = "{\"depth\":$depth,\"pierce\":$p_str}"
+    let res: std.json.Value = p.send(mut b, "DOM.getDocument", params)?
+    p.process_events(mut b)
+    res
+}
+
+/// Returns the frame tree (`Page.getFrameTree`).
+pub fn Page.frame_tree(mut p: Page, mut b: Browser) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let res: std.json.Value = p.send(mut b, "Page.getFrameTree")?
+    p.process_events(mut b)
+    res
+}
+
+/// Sets the HTML content of the main frame directly (`Page.setDocumentContent`).
+pub fn Page.set_content(mut p: Page, mut b: Browser, html: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let params: str = "{\"frameId\":${json_str(p.main_frame_id)},\"html\":${json_str(html)}}"
+    p.send_void(mut b, "Page.setDocumentContent", params)?
+    p.process_events(mut b)
+}
+
+/// Fetches the response body for a completed network request (`Network.getResponseBody`).
+pub fn Page.response_body(mut p: Page, mut b: Browser, request_id: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let params: str = "{\"requestId\":${json_str(request_id)}}"
+    let res: std.json.Value = p.send(mut b, "Network.getResponseBody", params)?
+    p.process_events(mut b)
+    val_str(res, "body")
+}
+
+/// Clears buffered event vectors on the Page.
+pub fn Page.clear_events(mut p: Page) {
+    p.console_messages.clear()
+    p.page_errors.clear()
+    p.requests.clear()
+    p.responses.clear()
+    p.paused_requests.clear()
+    p.dialogs.clear()
+    p.raw_events.clear()
+}
+
+/// Navigates backward in session history (`Page.getNavigationHistory` + `Page.navigateToHistoryEntry`).
+pub fn Page.go_back(
+    mut p: Page,
+    mut b: Browser,
+    wait_until: WaitUntil = WaitUntil.Load,
+    timeout_ms: u64 = 30_000u64,
+) -> Option<HttpResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    p.navigate_history_delta(mut b, -1i64, wait_until, timeout_ms)?
+}
+
+/// Navigates forward in session history.
+pub fn Page.go_forward(
+    mut p: Page,
+    mut b: Browser,
+    wait_until: WaitUntil = WaitUntil.Load,
+    timeout_ms: u64 = 30_000u64,
+) -> Option<HttpResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    p.navigate_history_delta(mut b, 1i64, wait_until, timeout_ms)?
+}
+
+priv fn Page.navigate_history_delta(
+    mut p: Page,
+    mut b: Browser,
+    delta: i64,
+    wait_until: WaitUntil,
+    timeout_ms: u64,
+) -> Option<HttpResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let hist: std.json.Value = p.send(mut b, "Page.getNavigationHistory")?
+    let cur_idx: i64 = val_i64(hist, "currentIndex", -1i64)
+    let target_idx: i64 = cur_idx + delta
+    if target_idx < 0i64 {
+        return Option.None
+    }
+    let entry_id_opt: Option<i64> = if hist.get_view("entries") is .Some(entries) {
+        match entries {
+            .List { items } => {
+                let u_idx: u64 = target_idx.to_u64()
+                if u_idx < items.len() {
+                    Option.Some(val_i64(items[u_idx], "id", -1i64))
+                } else {
+                    Option.None
+                }
+            },
+            _ => Option.None,
+        }
+    } else {
+        Option.None
+    }
+    let .Some(entry_id) = entry_id_opt else { return Option.None }
+    if entry_id < 0i64 {
+        return Option.None
+    }
+
+    p.process_events(mut b)
+    p.expected_loader_id = ""
+    p.saw_frame_navigated = false
+    p.saw_dom_content_loaded = false
+    p.saw_load = false
+    p.last_doc_response = Option.None
+
+    let deadline: u64 = deadline_from_ms(timeout_ms)
+    let _ = p.send(mut b, "Page.navigateToHistoryEntry", "{\"entryId\":$entry_id}", timeout_ms)?
+    p.process_events(mut b)
+    p.wait_for_navigation_condition(mut b, wait_until, deadline, timeout_ms)?
+    p.last_doc_response.clone()
+}
+
+/// Enables or disables JavaScript execution on this Page (`Emulation.setScriptExecutionDisabled`).
+pub fn Page.set_javascript_enabled(mut p: Page, mut b: Browser, enabled: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let val: str = if enabled { "false" } else { "true" }
+    let _ = p.send(mut b, "Emulation.setScriptExecutionDisabled", "{\"value\":$val}")?
+    p.process_events(mut b)
+}
+
+/// Reads cookies matching `urls` (or the current page URL when `urls` is empty).
+pub fn Page.cookies(mut p: Page, mut b: Browser, urls: [str] = []) -> Vec<Cookie>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let params: str = if urls.len() > 0u64 {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf.push_str("{\"urls\":[")
+        for i in 0..urls.len() {
+            if i > 0u64 { buf.push_byte(',') }
+            buf.push_str(json_str(urls[i]))
+        }
+        buf.push_str("]}")
+        buf.to_str() catch { std.Malformed { at } => fail Error.Json { message: "bad utf8 at $at" } }
+    } else if p.current_url.starts_with("http://") || p.current_url.starts_with("https://") {
+        "{\"urls\":[${json_str(p.current_url)}]}"
+    } else {
+        "{}"
+    }
+    let res: std.json.Value = p.send(mut b, "Network.getCookies", params)?
+    p.process_events(mut b)
+    let out: Vec<Cookie> = []
+    if res.get_view("cookies") is .Some(list) {
+        match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item: view std.json.Value = items[i]
+                    out.push(Cookie {
+                        name: val_str(item, "name"),
+                        value: val_str(item, "value"),
+                        domain: val_str(item, "domain"),
+                        path: val_str(item, "path", "/"),
+                        url: "",
+                        expires: val_f64(item, "expires", -1.0),
+                        size: val_i64(item, "size", 0i64),
+                        http_only: val_bool(item, "httpOnly", false),
+                        secure: val_bool(item, "secure", false),
+                        session: val_bool(item, "session", true),
+                        same_site: val_str(item, "sameSite"),
+                    })
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Sets cookies on this Page (defaulting `url` to the current page URL when `url`/`domain` are empty).
+pub fn Page.set_cookies(mut p: Page, mut b: Browser, cookies: [Cookie])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let default_url: str = if p.current_url.starts_with("http://") || p.current_url.starts_with("https://") {
+        p.current_url.clone()
+    } else {
+        ""
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("{\"cookies\":[")
+    for i in 0..cookies.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let ck: view Cookie = cookies[i]
+        buf.push_byte('{')
+        let first: bool = true
+        push_field(mut buf, mut first, "name", json_str(ck.name))
+        push_field(mut buf, mut first, "value", json_str(ck.value))
+        if !ck.url.is_empty() {
+            push_field(mut buf, mut first, "url", json_str(ck.url))
+        } else if ck.domain.is_empty() && !default_url.is_empty() {
+            push_field(mut buf, mut first, "url", json_str(default_url))
+        }
+        if !ck.domain.is_empty() {
+            push_field(mut buf, mut first, "domain", json_str(ck.domain))
+        }
+        if !ck.path.is_empty() {
+            push_field(mut buf, mut first, "path", json_str(ck.path))
+        }
+        if ck.expires >= 0.0 {
+            push_field(mut buf, mut first, "expires", std.text.show(ck.expires))
+        }
+        if ck.http_only {
+            push_field(mut buf, mut first, "httpOnly", "true")
+        }
+        if ck.secure {
+            push_field(mut buf, mut first, "secure", "true")
+        }
+        if !ck.same_site.is_empty() && ck.same_site != "Default" {
+            push_field(mut buf, mut first, "sameSite", json_str(ck.same_site))
+        }
+        buf.push_byte('}')
+    }
+    buf.push_str("]}")
+    let params: str = buf.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "bad utf8 in set_cookies at $at" },
+    }
+    let _ = p.send(mut b, "Network.setCookies", params)?
+    p.process_events(mut b)
+}
+
+/// Deletes matching cookies on this Page (`Network.deleteCookies`).
+pub fn Page.delete_cookies(mut p: Page, mut b: Browser, cookies: [Cookie])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    for i in 0..cookies.len() {
+        let ck: view Cookie = cookies[i]
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf.push_byte('{')
+        let first: bool = true
+        push_field(mut buf, mut first, "name", json_str(ck.name))
+        if !ck.url.is_empty() {
+            push_field(mut buf, mut first, "url", json_str(ck.url))
+        } else if !ck.domain.is_empty() {
+            push_field(mut buf, mut first, "domain", json_str(ck.domain))
+            if !ck.path.is_empty() {
+                push_field(mut buf, mut first, "path", json_str(ck.path))
+            }
+        } else if p.current_url.starts_with("http://") || p.current_url.starts_with("https://") {
+            push_field(mut buf, mut first, "url", json_str(p.current_url))
+        }
+        buf.push_byte('}')
+        let params: str = buf.to_str() catch {
+            std.Malformed { at } => fail Error.Json { message: "bad utf8 in delete_cookies at $at" },
+        }
+        let _ = p.send(mut b, "Network.deleteCookies", params)?
+    }
+    p.process_events(mut b)
+}
+
+/// Queries the first element matching a CSS, `xpath/...`, or `aria/...` selector (`Page.$`).
+pub fn Page.query_selector(mut p: Page, mut b: Browser, selector: str) -> Option<ElementHandle>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if is_aria_selector(selector) {
+        return p.query_aria_one(mut b, selector)?
+    }
+    let expr: str = if selector.starts_with("xpath/") {
+        let xp: str = selector[6..selector.len()].clone()
+        "(() => { const r = document.evaluate(${json_str(xp)}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null); return r.singleNodeValue; })()"
+    } else {
+        "document.querySelector(${json_str(selector)})"
+    }
+    let obj: RemoteObject = p.evaluate_handle(mut b, expr)?
+    if !obj.object_id.is_empty() && obj.subtype != "null" {
+        Option.Some(ElementHandle { session_id: p.session_id.clone(), object_id: move obj.object_id })
+    } else {
+        Option.None
+    }
+}
+
+/// Queries all elements matching a CSS, `xpath/...`, or `aria/...` selector (`Page.$$`).
+pub fn Page.query_selector_all(mut p: Page, mut b: Browser, selector: str) -> Vec<ElementHandle>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if is_aria_selector(selector) {
+        return p.query_aria_all(mut b, selector)?
+    }
+    let expr: str = if selector.starts_with("xpath/") {
+        let xp: str = selector[6..selector.len()].clone()
+        "(() => { const r = document.evaluate(${json_str(xp)}, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); const a = []; for (let i = 0; i < r.snapshotLength; i++) a.push(r.snapshotItem(i)); return a; })()"
+    } else {
+        "Array.from(document.querySelectorAll(${json_str(selector)}))"
+    }
+    let arr: RemoteObject = p.evaluate_handle(mut b, expr)?
+    if arr.object_id.is_empty() {
+        return []
+    }
+    extract_array_handles(mut p, mut b, arr.object_id)?
+}
+
+/// Runs `fn_expr(el, ...args)` on the first element matching `selector` (`Page.$eval`).
+pub fn Page.eval_selector(
+    mut p: Page,
+    mut b: Browser,
+    selector: str,
+    fn_expr: str,
+    args_json: [str] = [],
+) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let .Some(handle) = p.query_selector(mut b, selector)? else {
+        fail Error.NotFound { message: "Error: failed to find element matching selector ${json_str(selector)}" }
+    }
+    let res: std.Result<std.json.Value, Error> = try {
+        std.Result.Ok(handle.evaluate(mut p, mut b, fn_expr, args_json)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let _ = try {
+        handle.dispose(mut p, mut b)?
+        true
+    } catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => false,
+    }
+    match move res {
+        .Ok(v) => move v,
+        .Err(e) => fail e,
+    }
+}
+
+/// Runs `fn_expr(els, ...args)` on an array of all elements matching `selector` (`Page.$$eval`).
+pub fn Page.eval_selector_all(
+    mut p: Page,
+    mut b: Browser,
+    selector: str,
+    fn_expr: str,
+    args_json: [str] = [],
+) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let query_js: str = if selector.starts_with("xpath/") {
+        let xp: str = selector[6..selector.len()].clone()
+        "(() => { const r = document.evaluate(${json_str(xp)}, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); const a = []; for (let i = 0; i < r.snapshotLength; i++) a.push(r.snapshotItem(i)); return a; })()"
+    } else {
+        "Array.from(document.querySelectorAll(${json_str(selector)}))"
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("(")
+    buf.push_str(fn_expr)
+    buf.push_str(")(")
+    buf.push_str(query_js)
+    for i in 0..args_json.len() {
+        buf.push_byte(',')
+        buf.push_str(args_json[i])
+    }
+    buf.push_byte(')')
+    let expr: str = buf.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "bad utf8 in eval_selector_all at $at" },
+    }
+    p.evaluate(mut b, expr)?
+}
+
+/// Resolves the clickable viewport center `(x, y)` of `selector` using pure CDP DOM commands
+/// (`DOM.getDocument` -> `DOM.querySelector` -> `DOM.scrollIntoViewIfNeeded` -> `DOM.getContentQuads`)
+/// so it works even with JavaScript disabled, removed `window.Node`, SVG elements, and quirks mode.
+priv fn Page.resolve_element_center(mut p: Page, mut b: Browser, selector: str) -> (f64, f64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let doc: std.json.Value = p.send(mut b, "DOM.getDocument", "{\"depth\":0}")?
+    let root_id: i64 = if doc.get_view("root") is .Some(r) { val_i64(r, "nodeId", 0i64) } else { 0i64 }
+    if root_id == 0i64 {
+        fail Error.NotFound { message: "No element found for selector: $selector" }
+    }
+    let qres: std.json.Value = p.send(
+        mut b,
+        "DOM.querySelector",
+        "{\"nodeId\":$root_id,\"selector\":${json_str(selector)}}",
+    )?
+    let node_id: i64 = val_i64(qres, "nodeId", 0i64)
+    if node_id == 0i64 {
+        fail Error.NotFound { message: "No element found for selector: $selector" }
+    }
+    let _ = p.send(mut b, "DOM.scrollIntoViewIfNeeded", "{\"nodeId\":$node_id}") catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => std.json.Value.Null,
+    }
+    let metrics: std.json.Value = p.send(mut b, "Page.getLayoutMetrics")?
+    let vw: f64 = if metrics.get_view("cssLayoutViewport") is .Some(lv) { val_f64(lv, "clientWidth", 10000.0) } else { 10000.0 }
+    let vh: f64 = if metrics.get_view("cssLayoutViewport") is .Some(lv) { val_f64(lv, "clientHeight", 10000.0) } else { 10000.0 }
+
+    let quads_res: std.Result<std.json.Value, Error> = try {
+        std.Result.Ok(p.send(mut b, "DOM.getContentQuads", "{\"nodeId\":$node_id}")?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    if quads_res is .Ok(qr) {
+        if qr.get_view("quads") is .Some(qlist) {
+            match qlist {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        if clipped_quad_center(items[i], vw, vh) is .Some(pt) {
+                            return pt
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    // Fallback to DOM.getBoxModel (handles pseudo-element-only inline spans like span::before)
+    let box_res: std.Result<std.json.Value, Error> = try {
+        std.Result.Ok(p.send(mut b, "DOM.getBoxModel", "{\"nodeId\":$node_id}")?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    if box_res is .Ok(br) {
+        if br.get_view("model") is .Some(m) {
+            if m.get_view("border") is .Some(border) {
+                if clipped_quad_center(border, vw, vh) is .Some(pt) {
+                    return pt
+                }
+            }
+        }
+    }
+    fail Error.NotFound { message: "Node is either not clickable or not an Element: $selector" }
+}
+
+/// Clicks an element matching `selector` with explicit `ClickOptions` (`count`, `button`).
+pub fn Page.click_with(mut p: Page, mut b: Browser, selector: str, opts: ClickOptions)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    p.saw_same_doc_nav = false
+    let (x, y) = p.resolve_element_center(mut b, selector)?
+    p.mouse_click_with(mut b, x, y, opts)?
+}
+
+/// Focuses the first element matching `selector` (`Page.focus`, works with JS disabled).
+pub fn Page.focus(mut p: Page, mut b: Browser, selector: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let doc: std.json.Value = p.send(mut b, "DOM.getDocument", "{\"depth\":0}")?
+    let root_id: i64 = if doc.get_view("root") is .Some(r) { val_i64(r, "nodeId", 0i64) } else { 0i64 }
+    let qres: std.json.Value = p.send(mut b, "DOM.querySelector", "{\"nodeId\":$root_id,\"selector\":${json_str(selector)}}")?
+    let node_id: i64 = val_i64(qres, "nodeId", 0i64)
+    if node_id == 0i64 {
+        fail Error.NotFound { message: "No element found for selector: $selector" }
+    }
+    let _ = p.send(mut b, "DOM.focus", "{\"nodeId\":$node_id}")?
+    p.process_events(mut b)
+}
+
+/// Scrolls the first element matching `selector` into view and hovers over its center (`Page.hover`).
+pub fn Page.hover(mut p: Page, mut b: Browser, selector: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let (x, y) = p.resolve_element_center(mut b, selector)?
+    p.mouse_move(mut b, x, y)?
+}
+
+/// Focuses `selector` and types `text` (`Page.type`).
+pub fn Page.type_into(mut p: Page, mut b: Browser, selector: str, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    p.focus(mut b, selector)?
+    p.keyboard_type(mut b, text)?
+}
+
+/// Moves the mouse cursor to `(x, y)` (`mouse.move`).
+pub fn Page.mouse_move(mut p: Page, mut b: Browser, x: f64, y: f64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    p.mouse_x = x
+    p.mouse_y = y
+    let xs: str = std.text.show(x)
+    let ys: str = std.text.show(y)
+    let btn: str = active_mouse_button_name(p.mouse_buttons)
+    let params: str = "{\"type\":\"mouseMoved\",\"x\":$xs,\"y\":$ys,\"button\":${json_str(btn)},\"buttons\":${p.mouse_buttons},\"modifiers\":${p.modifiers}}"
+    p.send_void(mut b, "Input.dispatchMouseEvent", params)?
+    p.process_events(mut b)
+}
+
+/// Presses a mouse button at the current mouse position (`mouse.down`).
+pub fn Page.mouse_down(mut p: Page, mut b: Browser, button: str = "left", count: i64 = 1i64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    p.mouse_buttons = p.mouse_buttons | mouse_button_mask(button)
+    let xs: str = std.text.show(p.mouse_x)
+    let ys: str = std.text.show(p.mouse_y)
+    let params: str = "{\"type\":\"mousePressed\",\"x\":$xs,\"y\":$ys,\"button\":${json_str(button)},\"buttons\":${p.mouse_buttons},\"clickCount\":$count,\"modifiers\":${p.modifiers}}"
+    p.send_void(mut b, "Input.dispatchMouseEvent", params)?
+    p.process_events(mut b)
+}
+
+/// Releases a mouse button at the current mouse position (`mouse.up`).
+pub fn Page.mouse_up(mut p: Page, mut b: Browser, button: str = "left", count: i64 = 1i64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let mask: i64 = mouse_button_mask(button)
+    p.mouse_buttons = p.mouse_buttons & (~mask)
+    let xs: str = std.text.show(p.mouse_x)
+    let ys: str = std.text.show(p.mouse_y)
+    let params: str = "{\"type\":\"mouseReleased\",\"x\":$xs,\"y\":$ys,\"button\":${json_str(button)},\"buttons\":${p.mouse_buttons},\"clickCount\":$count,\"modifiers\":${p.modifiers}}"
+    p.send_void(mut b, "Input.dispatchMouseEvent", params)?
+    p.process_events(mut b)
+}
+
+/// Dispatches a mouse wheel event at the current mouse position (`mouse.wheel`).
+pub fn Page.mouse_wheel(mut p: Page, mut b: Browser, delta_x: f64 = 0.0, delta_y: f64 = 0.0)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let xs: str = std.text.show(p.mouse_x)
+    let ys: str = std.text.show(p.mouse_y)
+    let dxs: str = std.text.show(delta_x)
+    let dys: str = std.text.show(delta_y)
+    let params: str = "{\"type\":\"mouseWheel\",\"x\":$xs,\"y\":$ys,\"deltaX\":$dxs,\"deltaY\":$dys,\"modifiers\":${p.modifiers},\"pointerType\":\"mouse\"}"
+    p.send_void(mut b, "Input.dispatchMouseEvent", params)?
+    p.process_events(mut b)
+}
+
+/// Holds a keyboard key down and updates the active modifier bitmask (`keyboard.down`).
+pub fn Page.keyboard_down(mut p: Page, mut b: Browser, key: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let mod_bit: i64 = key_modifier_bit(key)
+    p.modifiers = p.modifiers | mod_bit
+    let (dom_key, code, vk, text) = key_definition(key)
+    let params: str = if text.is_empty() {
+        "{\"type\":\"rawKeyDown\",\"key\":${json_str(dom_key)},\"code\":${json_str(code)},\"windowsVirtualKeyCode\":$vk,\"modifiers\":${p.modifiers}}"
+    } else {
+        "{\"type\":\"keyDown\",\"key\":${json_str(dom_key)},\"code\":${json_str(code)},\"text\":${json_str(text)},\"unmodifiedText\":${json_str(text)},\"windowsVirtualKeyCode\":$vk,\"modifiers\":${p.modifiers}}"
+    }
+    p.send_void(mut b, "Input.dispatchKeyEvent", params)?
+    p.process_events(mut b)
+}
+
+/// Releases a held keyboard key and updates the active modifier bitmask (`keyboard.up`).
+pub fn Page.keyboard_up(mut p: Page, mut b: Browser, key: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let mod_bit: i64 = key_modifier_bit(key)
+    p.modifiers = p.modifiers & (~mod_bit)
+    let (dom_key, code, vk, _text) = key_definition(key)
+    let params: str = "{\"type\":\"keyUp\",\"key\":${json_str(dom_key)},\"code\":${json_str(code)},\"windowsVirtualKeyCode\":$vk,\"modifiers\":${p.modifiers}}"
+    p.send_void(mut b, "Input.dispatchKeyEvent", params)?
+    p.process_events(mut b)
+}
+
+/// Configures automatic handling for `Page.javascriptDialogOpening` (`alert`/`confirm`/`prompt`).
+pub fn Page.set_dialog_policy(mut p: Page, mut b: Browser, move policy: DialogPolicy) {
+    b.conn.set_dialog_policy(p.session_id, move policy)
+}
+
+/// Clears any configured automatic dialog policy.
+pub fn Page.clear_dialog_policy(mut p: Page, mut b: Browser) {
+    b.conn.clear_dialog_policy(p.session_id)
+}
+
+/// Returns all frames currently attached to this Page in depth-first tree order (`Page.frames`),
+/// merging any auto-attached out-of-process iframe (OOPIF) sessions.
+pub fn Page.frames(mut p: Page, mut b: Browser) -> Vec<Frame>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let res: std.json.Value = p.frame_tree(mut b)?
+    let out: Vec<Frame> = []
+    if res.get_view("frameTree") is .Some(ft) {
+        collect_frame_tree(ft, p.session_id, mut out)
+    }
+    for i in 0..p.oopif_sessions.len() {
+        let (_, child_sid) = p.oopif_sessions[i]
+        let child_res: std.Result<std.json.Value, Error> = try {
+            std.Result.Ok(b.conn.send(Option.Some(child_sid.clone()), "Page.getFrameTree")?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        if child_res is .Ok(cr) {
+            if cr.get_view("frameTree") is .Some(cft) {
+                collect_frame_tree(cft, child_sid, mut out)
+            }
+        }
+    }
+    out
+}
+
+/// Returns the Page's current viewport settings if set (`Page.viewport`).
+pub fn Page.viewport(p: Page) -> Option<Viewport> {
+    p.current_viewport
+}
+
+/// Applies full viewport + mobile/touch/landscape emulation (`Page.setViewport`).
+/// Reloads the current non-blank document when `is_mobile` or `has_touch` changes,
+/// matching `puppeteer-core` so `ontouchstart` and mobile layout take effect immediately.
+pub fn Page.set_viewport_options(mut p: Page, mut b: Browser, vp: Viewport)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let prev_mobile: bool = match p.current_viewport { .Some(v) => v.is_mobile, .None => false }
+    let prev_touch: bool = match p.current_viewport { .Some(v) => v.has_touch, .None => false }
+    let needs_reload: bool = (prev_mobile != vp.is_mobile || prev_touch != vp.has_touch)
+        && p.current_url != "about:blank"
+        && !p.current_url.is_empty()
+
+    let mob: str = if vp.is_mobile { "true" } else { "false" }
+    let orient: str = if vp.is_landscape {
+        "{\"type\":\"landscapePrimary\",\"angle\":90}"
+    } else {
+        "{\"type\":\"portraitPrimary\",\"angle\":0}"
+    }
+    let metrics_params: str = "{\"width\":${vp.width},\"height\":${vp.height},\"deviceScaleFactor\":${std.text.show(vp.device_scale_factor)},\"mobile\":$mob,\"screenOrientation\":$orient}"
+    let touch_str: str = if vp.has_touch { "true" } else { "false" }
+    let touch_params: str = "{\"enabled\":$touch_str}"
+    let sid: Option<str> = Option.Some(p.session_id.clone())
+    let _ = b.conn.queue(sid, "Emulation.setDeviceMetricsOverride", metrics_params)?
+    let last: u64 = b.conn.queue(sid, "Emulation.setTouchEmulationEnabled", touch_params)?
+    b.conn.flush(30_000u64)?
+    let _ = b.conn.wait_for_id(last, "Emulation.setTouchEmulationEnabled", 30_000u64)?
+    p.current_viewport = Option.Some(vp)
+    if needs_reload {
+        let _ = p.reload(mut b)?
+    } else {
+        p.process_events(mut b)
+    }
+}
+
+/// Overrides the User-Agent header and `navigator.userAgent` (`Page.setUserAgent`).
+pub fn Page.set_user_agent(mut p: Page, mut b: Browser, user_agent: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let _ = p.send(mut b, "Emulation.setUserAgentOverride", "{\"userAgent\":${json_str(user_agent)}}")?
+    p.process_events(mut b)
+}
+
+/// Emulates CSS media type (`"screen"`, `"print"`, or `None` to reset) without clearing media features.
+pub fn Page.emulate_media_type(mut p: Page, mut b: Browser, media: Option<str> = Option.None)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let m: str = match media {
+        .None => "",
+        .Some(v) => {
+            if v == "screen" || v == "print" || v.is_empty() {
+                v.clone()
+            } else {
+                fail Error.Protocol { method: "Emulation.setEmulatedMedia", code: -1i64, message: "Unsupported media type: $v" }
+            }
+        },
+    }
+    p.emulated_media = move m
+    p.apply_emulated_media(mut b)?
+}
+
+/// Emulates CSS media features (e.g. `("prefers-color-scheme", "dark")`) without clearing media type.
+pub fn Page.emulate_media_features(mut p: Page, mut b: Browser, features: [(str, str)])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let next: Vec<(str, str)> = []
+    for f in features {
+        let (k, v) = f
+        next.push((k.clone(), v.clone()))
+    }
+    p.emulated_features = move next
+    p.apply_emulated_media(mut b)?
+}
+
+priv fn Page.apply_emulated_media(mut p: Page, mut b: Browser)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("{\"media\":")
+    buf.push_str(json_str(p.emulated_media))
+    buf.push_str(",\"features\":[")
+    for i in 0..p.emulated_features.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let (fk, fv) = p.emulated_features[i]
+        buf.push_str("{\"name\":")
+        buf.push_str(json_str(fk))
+        buf.push_str(",\"value\":")
+        buf.push_str(json_str(fv))
+        buf.push_byte('}')
+    }
+    buf.push_str("]}")
+    let params: str = buf.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "bad utf8 in setEmulatedMedia at $at" },
+    }
+    let _ = p.send(mut b, "Emulation.setEmulatedMedia", params)?
+    p.process_events(mut b)
+}
+
+/// Overrides the browser's ICU timezone (`Page.emulateTimezone`).
+pub fn Page.emulate_timezone(mut p: Page, mut b: Browser, timezone_id: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let _ = p.send(mut b, "Emulation.setTimezoneOverride", "{\"timezoneId\":${json_str(timezone_id)}}")?
+    p.process_events(mut b)
+}
+
+/// Toggles network offline emulation (`Page.setOfflineMode`).
+pub fn Page.set_offline_mode(mut p: Page, mut b: Browser, enabled: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let off: str = if enabled { "true" } else { "false" }
+    let _ = p.send(mut b, "Network.emulateNetworkConditions", "{\"offline\":$off,\"latency\":0,\"downloadThroughput\":-1,\"uploadThroughput\":-1}")?
+    p.process_events(mut b)
+}
+
+/// Enables CDP `Fetch` interception with a generic transport-level `InterceptPolicy`.
+pub fn Page.set_intercept_policy(mut p: Page, mut b: Browser, move policy: InterceptPolicy)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    b.conn.set_intercept_policy(p.session_id, move policy)
+    if !p.intercepting {
+        p.set_request_interception(mut b, true)?
+    }
+}
+
+/// Disables any active `InterceptPolicy` and turns off `Fetch` interception.
+pub fn Page.clear_intercept_policy(mut p: Page, mut b: Browser)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    b.conn.clear_intercept_policy(p.session_id)
+    if p.intercepting {
+        p.set_request_interception(mut b, false)?
+    }
+}
+
+/// Prints the current page to PDF and returns raw `%PDF-` bytes (`Page.pdf`).
+pub fn Page.pdf(mut p: Page, mut b: Browser, opts: PdfOptions = PdfOptions {}) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if opts.wait_for_fonts {
+        let _ = p.evaluate(mut b, "document.fonts ? document.fonts.ready.then(() => true) : true", opts.timeout_ms) catch {
+            Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => std.json.Value.Null,
+        }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_byte('{')
+    let first: bool = true
+    push_field(mut buf, mut first, "landscape", if opts.landscape { "true" } else { "false" })
+    push_field(mut buf, mut first, "printBackground", if opts.print_background { "true" } else { "false" })
+    push_field(mut buf, mut first, "scale", std.text.show(opts.scale))
+    push_field(mut buf, mut first, "paperWidth", std.text.show(opts.paper_width))
+    push_field(mut buf, mut first, "paperHeight", std.text.show(opts.paper_height))
+    push_field(mut buf, mut first, "preferCSSPageSize", if opts.prefer_css_page_size { "true" } else { "false" })
+    if !opts.page_ranges.is_empty() {
+        push_field(mut buf, mut first, "pageRanges", json_str(opts.page_ranges))
+    }
+    buf.push_byte('}')
+    let params: str = buf.to_str() catch {
+        std.Malformed { at } => fail Error.Json { message: "bad utf8 in printToPDF at $at" },
+    }
+    let b64: str = b.conn.send_str_field(
+        Option.Some(p.session_id.clone()),
+        "Page.printToPDF",
+        params,
+        "data",
+        opts.timeout_ms,
+    )?
+    p.process_events(mut b)
+    std.enc.base64_decode_vec(b64, std.enc.Base64.Standard) catch {
+        std.Malformed { .. } => fail Error.Json { message: "invalid base64 in printToPDF response" },
+    }
+}
+
+/// Selects matching `<option>` values on the `<select>` matching `selector` (`Page.select`).
+pub fn Page.select(mut p: Page, mut b: Browser, selector: str, values: [str]) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let .Some(handle) = p.query_selector(mut b, selector)? else {
+        fail Error.NotFound { message: "Error: failed to find element matching selector ${json_str(selector)}" }
+    }
+    let res: std.Result<Vec<str>, Error> = try {
+        std.Result.Ok(handle.select(mut p, mut b, values)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let _ = try {
+        handle.dispose(mut p, mut b)?
+        true
+    } catch {
+        Error.Protocol { .. } | Error.Timeout { .. } | Error.Launch { .. } | Error.Transport { .. } | Error.Json { .. } | Error.Closed { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => false,
+    }
+    match move res {
+        .Ok(v) => move v,
+        .Err(e) => fail e,
+    }
+}
+
+/// Injects a `<script>` tag by URL, file path, or inline content (`Page.addScriptTag`).
+pub fn Page.add_script_tag(mut p: Page, mut b: Browser, opts: ScriptTagOptions) -> ElementHandle
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let count: u64 = (if !opts.url.is_empty() { 1u64 } else { 0u64 })
+        + (if !opts.path.is_empty() { 1u64 } else { 0u64 })
+        + (if !opts.content.is_empty() { 1u64 } else { 0u64 })
+    if count != 1u64 {
+        fail Error.Evaluation { message: "Exactly one of `url`, `path`, or `content` must be specified." }
+    }
+    let expr: str = if !opts.url.is_empty() {
+        "(async () => { const s = document.createElement('script'); s.src = ${json_str(opts.url)}; if (${json_str(opts.kind)}) s.type = ${json_str(opts.kind)}; const p = new Promise((res, rej) => { s.onload = () => res(s); s.onerror = () => rej(new Error('Could not load script ' + ${json_str(opts.url)})); }); document.head.appendChild(s); return await p; })()"
+    } else {
+        let code: str = if !opts.path.is_empty() {
+            std.sys.Fs.read_text(opts.path) catch {
+                std.sys.IoError { .. } => fail Error.Io { message: "reading script ${opts.path} failed" },
+                std.Malformed { at } => fail Error.Io { message: "invalid utf-8 in script ${opts.path} at $at" },
+            }
+        } else {
+            opts.content.clone()
+        }
+        "(() => { const s = document.createElement('script'); if (${json_str(opts.kind)}) s.type = ${json_str(opts.kind)}; s.text = ${json_str(code)}; document.head.appendChild(s); return s; })()"
+    }
+    let obj: RemoteObject = p.evaluate_handle(mut b, expr)?
+    let .Some(el) = obj.as_element(p.session_id) else {
+        fail Error.Evaluation { message: "addScriptTag did not return an element" }
+    }
+    el
+}
+
+/// Injects a `<link rel="stylesheet">` or `<style>` tag by URL, file path, or inline content (`Page.addStyleTag`).
+pub fn Page.add_style_tag(mut p: Page, mut b: Browser, opts: StyleTagOptions) -> ElementHandle
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let count: u64 = (if !opts.url.is_empty() { 1u64 } else { 0u64 })
+        + (if !opts.path.is_empty() { 1u64 } else { 0u64 })
+        + (if !opts.content.is_empty() { 1u64 } else { 0u64 })
+    if count != 1u64 {
+        fail Error.Evaluation { message: "Exactly one of `url`, `path`, or `content` must be specified." }
+    }
+    let expr: str = if !opts.url.is_empty() {
+        "(async () => { const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = ${json_str(opts.url)}; const p = new Promise((res, rej) => { l.onload = () => res(l); l.onerror = () => rej(new Error('Could not load style ' + ${json_str(opts.url)})); }); document.head.appendChild(l); return await p; })()"
+    } else {
+        let css: str = if !opts.path.is_empty() {
+            std.sys.Fs.read_text(opts.path) catch {
+                std.sys.IoError { .. } => fail Error.Io { message: "reading style ${opts.path} failed" },
+                std.Malformed { at } => fail Error.Io { message: "invalid utf-8 in style ${opts.path} at $at" },
+            }
+        } else {
+            opts.content.clone()
+        }
+        "(async () => { const s = document.createElement('style'); s.type = 'text/css'; s.appendChild(document.createTextNode(${json_str(css)})); const p = new Promise((res, rej) => { s.onload = () => res(s); s.onerror = () => rej(new Error('Could not load style')); }); document.head.appendChild(s); return await p; })()"
+    }
+    let obj: RemoteObject = p.evaluate_handle(mut b, expr)?
+    let .Some(el) = obj.as_element(p.session_id) else {
+        fail Error.Evaluation { message: "addStyleTag did not return an element" }
+    }
+    el
+}
+
+/// Enables or disables the browser HTTP cache (`Page.setCacheEnabled`).
+pub fn Page.set_cache_enabled(mut p: Page, mut b: Browser, enabled: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let disabled: str = if enabled { "false" } else { "true" }
+    let _ = p.send(mut b, "Network.setCacheDisabled", "{\"cacheDisabled\":$disabled}")?
+    p.process_events(mut b)
+}
+
+/// Enables or disables Content-Security-Policy bypass (`Page.setBypassCSP`).
+pub fn Page.set_bypass_csp(mut p: Page, mut b: Browser, enabled: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let val: str = if enabled { "true" } else { "false" }
+    let _ = p.send(mut b, "Page.setBypassCSP", "{\"enabled\":$val}")?
+    p.process_events(mut b)
+}
+
+/// Overrides or clears geographic coordinates (`Page.setGeolocation`).
+pub fn Page.set_geolocation(mut p: Page, mut b: Browser, loc: Option<Geolocation>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    match loc {
+        .None => {
+            let _ = p.send(mut b, "Emulation.clearGeolocationOverride", "{}")?
+        },
+        .Some(g) => {
+            if g.longitude < -180.0 || g.longitude > 180.0 {
+                fail Error.Protocol { method: "Emulation.setGeolocationOverride", code: -1i64, message: "Invalid longitude ${std.text.show(g.longitude)}: precondition -180 <= LONGITUDE <= 180 failed." }
+            }
+            if g.latitude < -90.0 || g.latitude > 90.0 {
+                fail Error.Protocol { method: "Emulation.setGeolocationOverride", code: -1i64, message: "Invalid latitude ${std.text.show(g.latitude)}: precondition -90 <= LATITUDE <= 90 failed." }
+            }
+            if g.accuracy < 0.0 {
+                fail Error.Protocol { method: "Emulation.setGeolocationOverride", code: -1i64, message: "Invalid accuracy ${std.text.show(g.accuracy)}: precondition 0 <= ACCURACY failed." }
+            }
+            let params: str = "{\"latitude\":${std.text.show(g.latitude)},\"longitude\":${std.text.show(g.longitude)},\"accuracy\":${std.text.show(g.accuracy)}}"
+            let _ = p.send(mut b, "Emulation.setGeolocationOverride", params)?
+        },
+    }
+    p.process_events(mut b)
+}
+
+/// Configures HTTP Basic/Digest authentication credentials (`Page.authenticate`).
+pub fn Page.authenticate(mut p: Page, mut b: Browser, creds: Option<AuthCredentials>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    match creds {
+        .Some(c) => {
+            b.conn.set_auth_credentials(p.session_id, c.clone())
+            let _ = p.send(mut b, "Fetch.enable", "{\"handleAuthRequests\":true,\"patterns\":[{\"urlPattern\":\"*\"}]}")?
+            p.intercepting = true
+        },
+        .None => {
+            b.conn.clear_auth_credentials(p.session_id)
+            if p.intercepting {
+                p.set_request_interception(mut b, false)?
+            }
+        },
+    }
+    p.process_events(mut b)
+}
+
+/// Exposes a Blood function on `window[name]` callable from page JavaScript (`Page.exposeFunction`).
+/// Uses an internal CDP binding name (`__pptr_bind_<name>`) so Chromium's BFCache restore
+/// re-attaches the native binding without clobbering the JS Promise wrapper on `globalThis[name]`.
+pub fn Page.expose_function(
+    mut p: Page,
+    mut b: Browser,
+    name: str,
+    func: fn(Vec<std.json.Value>) -> std.Result<std.json.Value, str>,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let bind_name: str = "__pptr_bind_$name"
+    b.conn.set_binding(p.session_id, bind_name, func)
+    let _ = p.send(mut b, "Runtime.addBinding", "{\"name\":${json_str(bind_name)}}")?
+    let wrapper: str = "(() => { const n = ${json_str(name)}; const bn = ${json_str(bind_name)}; if (!globalThis.__pptr_cbs) { globalThis.__pptr_cbs = new Map(); globalThis.__pptr_seq = 0; globalThis.__pptr_deliver = (fnName, seq, ok, val) => { const cb = globalThis.__pptr_cbs.get(fnName + ':' + seq); if (!cb) return; globalThis.__pptr_cbs.delete(fnName + ':' + seq); if (ok) cb.resolve(val); else cb.reject(new Error(String(val))); }; } globalThis[n] = (...args) => new Promise((resolve, reject) => { const seq = ++globalThis.__pptr_seq; globalThis.__pptr_cbs.set(bn + ':' + seq, { resolve, reject }); globalThis[bn](JSON.stringify({ seq, args })); }); })()\n//# sourceURL=pptr:expose_function\n"
+    let script_id: str = p.evaluate_on_new_document(mut b, wrapper)?
+    if !script_id.is_empty() {
+        p.exposed_script_ids.insert(name.clone(), move script_id)
+    }
+    let _ = p.evaluate(mut b, wrapper)?
+    p.process_events(mut b)
+}
+
+/// Removes a previously exposed function from `window[name]` (`Page.removeExposedFunction`).
+pub fn Page.remove_exposed_function(mut p: Page, mut b: Browser, name: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let bind_name: str = "__pptr_bind_$name"
+    b.conn.remove_binding(p.session_id, bind_name)
+    if p.exposed_script_ids.remove(name) is .Some(script_id) {
+        p.send_void(mut b, "Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${json_str(script_id)}}")?
+    }
+    let _ = p.send_void(mut b, "Runtime.removeBinding", "{\"name\":${json_str(bind_name)}}")?
+    let _ = p.evaluate(mut b, "delete globalThis[${json_str(name)}]; delete globalThis[${json_str(bind_name)}];")?
+    p.process_events(mut b)
+}
+
+/// Returns currently active Web Workers attached to this Page (`Page.workers`).
+pub fn Page.workers(mut p: Page, mut b: Browser) -> Vec<WebWorker> {
+    p.process_events(mut b)
+    p.workers_list.clone()
+}
+
+/// Waits for a selector (CSS, `xpath/...`, or `>>>` shadow-DOM piercing) with `visible`/`hidden` options.
+pub fn Page.wait_for_selector_with(
+    mut p: Page,
+    mut b: Browser,
+    selector: str,
+    opts: WaitForSelectorOptions = WaitForSelectorOptions {},
+) -> Option<ElementHandle>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let deadline: u64 = deadline_from_ms(opts.timeout_ms)
+    let find_js: str = deep_selector_js(selector)
+    let vis_expr: str = if opts.visible {
+        "(() => { const el = $find_js; if (!el) return null; const st = getComputedStyle(el); if (st.visibility === 'hidden' || st.display === 'none') return null; const r = el.getBoundingClientRect(); return (r.width > 0 || r.height > 0) ? el : null; })()"
+    } else if opts.hidden {
+        "(() => { const el = $find_js; if (!el) return true; const st = getComputedStyle(el); if (st.visibility === 'hidden' || st.display === 'none') return true; const r = el.getBoundingClientRect(); return (r.width === 0 && r.height === 0); })()"
+    } else {
+        find_js
+    }
+
+    loop {
+        let rem: u64 = remaining_ms(deadline)
+        if opts.hidden {
+            let eval_res: std.Result<std.json.Value, Error> = try {
+                std.Result.Ok(p.evaluate(mut b, vis_expr, rem)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            match move eval_res {
+                .Ok(val) => {
+                    if val.as_bool() ?? false {
+                        return Option.None
+                    }
+                },
+                .Err(err) => {
+                    if !err.is_stale() { fail err }
+                },
+            }
+        } else {
+            let handle_res: std.Result<RemoteObject, Error> = try {
+                std.Result.Ok(p.evaluate_handle(mut b, vis_expr, rem)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            match move handle_res {
+                .Ok(obj) => {
+                    if !obj.object_id.is_empty() && obj.subtype != "null" {
+                        return Option.Some(ElementHandle { session_id: p.session_id.clone(), object_id: move obj.object_id })
+                    }
+                },
+                .Err(err) => {
+                    if !err.is_stale() { fail err }
+                },
+            }
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail Error.Timeout { what: "Waiting for selector `$selector` failed: timeout ${opts.timeout_ms}ms exceeded" }
+        }
+        let step: u64 = std.num.min(remaining_ms(deadline), 40u64)
+        let _ = b.conn.pump(step)?
+    }
+}
+
+priv fn deep_selector_js(selector: str) -> str {
+    if selector.starts_with("xpath/") {
+        let xp: str = selector[6..selector.len()].clone()
+        "(() => { const r = document.evaluate(${json_str(xp)}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null); return r.singleNodeValue; })()"
+    } else if selector.contains(" >>> ") {
+        let parts: Vec<str> = selector.split(" >>> ")
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        buf.push_str("(() => { let root = document; const parts = [")
+        for i in 0..parts.len() {
+            if i > 0u64 { buf.push_byte(',') }
+            buf.push_str(json_str(parts[i].trim()))
+        }
+        buf.push_str("]; for (let i = 0; i < parts.length; i++) { const el = root.querySelector(parts[i]); if (!el) return null; if (i + 1 < parts.length) { if (!el.shadowRoot) return null; root = el.shadowRoot; } else { return el; } } return null; })()")
+        buf.to_str() catch { std.Malformed { .. } => "null" }
+    } else {
+        "document.querySelector(${json_str(selector)})"
+    }
+}
+
+// --- Internal helpers ---
+
+priv fn remaining_ms(deadline: u64) -> u64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline { 1u64 } else { (deadline - now) / 1_000_000u64 + 1u64 }
+}
+
+priv fn is_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { .. } => (v.as_f64() ?? 0.0) != 0.0,
+        .Str { value } => !value.is_empty(),
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+}
+
+priv fn format_console_args(params: std.json.Value) -> (str, u64) {
+    let parts: Vec<str> = []
+    let count: u64 = 0u64
+    if params.get_view("args") is .Some(args) {
+        match args {
+            .List { items } => {
+                count = items.len()
+                for i in 0..items.len() {
+                    let item: view std.json.Value = items[i]
+                    let kind: str = val_str(item, "type")
+                    let sub: str = val_str(item, "subtype")
+                    if kind == "undefined" {
+                        parts.push("undefined")
+                    } else if sub == "null" {
+                        parts.push("null")
+                    } else if sub == "error" {
+                        let desc: str = val_str(item, "description", "Error")
+                        let nl: u64 = desc.find("\n") catch { std.NotFound {} => desc.len() }
+                        parts.push(desc[0..nl].clone())
+                    } else if sub == "promise" {
+                        parts.push("[promise Promise]")
+                    } else if kind == "object" {
+                        let desc: str = val_str(item, "description")
+                        if desc == "Object" {
+                            parts.push("[object Object]")
+                        } else if !desc.is_empty() {
+                            parts.push(move desc)
+                        } else {
+                            parts.push("JSHandle@object")
+                        }
+                    } else if item.get_view("value") is .Some(v) {
+                        parts.push(v.as_str() ?? v.encode())
+                    } else {
+                        let desc: str = val_str(item, "description")
+                        parts.push(if !desc.is_empty() { move desc } else { move kind })
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    (std.text.join(parts, " "), count)
+}
+
+priv fn format_exception(params: std.json.Value) -> str {
+    if params.get_view("exceptionDetails") is .Some(ex) {
+        format_exception_details(ex)
+    } else {
+        "Uncaught exception"
+    }
+}
+
+pub fn normalize_eval_error(move e: Error) -> Error {
+    match e {
+        .Protocol { message, .. } => {
+            if message.contains("Inspected target navigated or closed")
+                || message.contains("Cannot find context with specified id")
+                || message.contains("Execution context was destroyed")
+            {
+                Error.Evaluation { message: "Execution context was destroyed, most likely because of a navigation." }
+            } else {
+                move e
+            }
+        },
+        _ => move e,
+    }
+}
+
+pub fn format_exception_details(ex: std.json.Value) -> str {
+    if ex.get_view("exception") is .Some(obj) {
+        let desc: str = val_str(obj, "description")
+        if !desc.is_empty() {
+            return desc
+        }
+        if obj.get_view("value") is .Some(v) {
+            let s: str = v.as_str() ?? v.encode()
+            if !s.is_empty() {
+                return s
+            }
+        }
+    }
+    val_str(ex, "text", "Uncaught exception")
+}
+
+priv fn char_to_str(cp: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    if cp < 0x80u32 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        b.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        b.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    b.to_str() catch { std.Malformed { .. } => "?" }
+}
+
+priv fn key_definition(key: str) -> (str, str, i64, str) {
+    match key {
+        "Enter" => ("Enter", "Enter", 13i64, "\r"),
+        "Tab" => ("Tab", "Tab", 9i64, ""),
+        "Backspace" => ("Backspace", "Backspace", 8i64, ""),
+        "Delete" => ("Delete", "Delete", 46i64, ""),
+        "Escape" => ("Escape", "Escape", 27i64, ""),
+        "ArrowUp" => ("ArrowUp", "ArrowUp", 38i64, ""),
+        "ArrowDown" => ("ArrowDown", "ArrowDown", 40i64, ""),
+        "ArrowLeft" => ("ArrowLeft", "ArrowLeft", 37i64, ""),
+        "ArrowRight" => ("ArrowRight", "ArrowRight", 39i64, ""),
+        "Home" => ("Home", "Home", 36i64, ""),
+        "End" => ("End", "End", 35i64, ""),
+        "PageUp" => ("PageUp", "PageUp", 33i64, ""),
+        "PageDown" => ("PageDown", "PageDown", 34i64, ""),
+        "Shift" => ("Shift", "ShiftLeft", 16i64, ""),
+        "Control" => ("Control", "ControlLeft", 17i64, ""),
+        "Alt" => ("Alt", "AltLeft", 18i64, ""),
+        "Meta" => ("Meta", "MetaLeft", 91i64, ""),
+        " " | "Space" => (" ", "Space", 32i64, " "),
+        _ => (key.clone(), key.clone(), 0i64, if key.len() == 1u64 { key.clone() } else { "" }),
+    }
+}
+
+priv fn key_modifier_bit(key: str) -> i64 {
+    match key {
+        "Alt" => 1i64,
+        "Control" => 2i64,
+        "Meta" => 4i64,
+        "Shift" => 8i64,
+        _ => 0i64,
+    }
+}
+
+priv fn mouse_button_mask(button: str) -> i64 {
+    match button {
+        "left" => 1i64,
+        "right" => 2i64,
+        "middle" => 4i64,
+        _ => 0i64,
+    }
+}
+
+priv fn active_mouse_button_name(buttons: i64) -> str {
+    if (buttons & 1i64) != 0i64 { "left" }
+    else if (buttons & 2i64) != 0i64 { "right" }
+    else if (buttons & 4i64) != 0i64 { "middle" }
+    else { "none" }
+}
+
+priv fn clipped_quad_center(quad: std.json.Value, vw: f64, vh: f64) -> Option<(f64, f64)> {
+    let .Some(bx) = quad_to_bounding_box(quad) else { return Option.None }
+    let x0: f64 = std.num.max(0.0, std.num.min(vw, bx.x))
+    let y0: f64 = std.num.max(0.0, std.num.min(vh, bx.y))
+    let x1: f64 = std.num.max(0.0, std.num.min(vw, bx.x + bx.width))
+    let y1: f64 = std.num.max(0.0, std.num.min(vh, bx.y + bx.height))
+    if (x1 - x0) < 0.5 || (y1 - y0) < 0.5 {
+        return Option.None
+    }
+    Option.Some(((x0 + x1) / 2.0, (y0 + y1) / 2.0))
+}

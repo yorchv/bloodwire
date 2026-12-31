@@ -1,0 +1,12 @@
+.blood/
+bench/.blood/
+bench/node_modules/
+bench/package-lock.json
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+.DS_Store

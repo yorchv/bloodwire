@@ -1,0 +1,75 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/{touchscreen,drag-and-drop}.test.ts
+
+test "upstream touch: Page.tap and multi-touch touch_start + tap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/input/touchscreen.html")?
+            p.tap(mut b, "button")?
+            let summary: str = p.evaluate(
+                mut b,
+                "globalThis.getEvents(5).then(evs => evs.map(e => e.type + ':' + (e.pointerType || (e.activeTouches ? e.activeTouches.length : ''))).join(','))",
+            )?.as_str() ?? ""
+            assert summary == "pointerdown:touch,touchstart:1,pointerup:touch,touchend:0,click:touch"
+
+            // Another touch already active before tap
+            let _ = p.goto(mut b, "$prefix/input/touchscreen.html")?
+            p.touch_start(mut b, 100.0, 100.0)?
+            p.tap(mut b, "button")?
+            let active_counts: str = p.evaluate(
+                mut b,
+                "globalThis.getEvents(6).then(evs => evs.filter(e => e.type === 'touchstart' || e.type === 'touchend').map(e => e.type + ':' + e.activeTouches.length).join(','))",
+            )?.as_str() ?? ""
+            assert active_counts == "touchstart:1,touchstart:2,touchend:1"
+            p.touch_end(mut b)?
+        }?
+    }
+}
+
+test "upstream drag: setDragInterception, drag, dragEnter, dragOver, drop, dragAndDrop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/input/drag-and-drop.html")?
+            assert !p.is_drag_interception_enabled()
+            p.set_drag_interception(mut b, true)?
+            assert p.is_drag_interception_enabled()
+
+            let .Some(draggable) = p.query_selector(mut b, "#drag")? else {
+                fail Error.NotFound { message: "no #drag" }
+            }
+            let .Some(dropzone) = p.query_selector(mut b, "#drop")? else {
+                fail Error.NotFound { message: "no #drop" }
+            }
+            let data: DragData = draggable.drag(mut p, mut b, 1.0, 1.0)?
+            assert !data.raw_json.is_empty()
+            assert data.raw_json.contains("\"items\"")
+            assert (p.eval_selector(mut b, "#drag-state", "el => parseInt(el.innerHTML, 10)")?.as_i64() ?? 0i64) == 1i64
+
+            dropzone.drag_enter(mut p, mut b, data)?
+            assert (p.eval_selector(mut b, "#drag-state", "el => parseInt(el.innerHTML, 10)")?.as_i64() ?? 0i64) == 12i64
+
+            dropzone.drag_over(mut p, mut b, data)?
+            assert (p.eval_selector(mut b, "#drag-state", "el => parseInt(el.innerHTML, 10)")?.as_i64() ?? 0i64) == 123i64
+
+            dropzone.drop(mut p, mut b, data)?
+            assert (p.eval_selector(mut b, "#drag-state", "el => parseInt(el.innerHTML, 10)")?.as_i64() ?? 0i64) == 12334i64
+
+            draggable.dispose(mut p, mut b)?
+            dropzone.dispose(mut p, mut b)?
+
+            // Single-call drag_and_drop
+            let _ = p.goto(mut b, "$prefix/input/drag-and-drop.html")?
+            let .Some(d2) = p.query_selector(mut b, "#drag")? else {
+                fail Error.NotFound { message: "no #drag 2" }
+            }
+            let .Some(z2) = p.query_selector(mut b, "#drop")? else {
+                fail Error.NotFound { message: "no #drop 2" }
+            }
+            d2.drag_and_drop(mut p, mut b, z2)?
+            assert (p.eval_selector(mut b, "#drag-state", "el => parseInt(el.innerHTML, 10)")?.as_i64() ?? 0i64) == 12334i64
+            d2.dispose(mut p, mut b)?
+            z2.dispose(mut p, mut b)?
+        }?
+    }
+}

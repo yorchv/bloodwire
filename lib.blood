@@ -1,0 +1,595 @@
+namespace bloodwire
+
+/// Version of the bloodwire library.
+pub fn version() -> str {
+    "0.1.0"
+}
+
+/// All errors produced by bloodwire.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    /// Chrome DevTools Protocol returned an error object (`code`, `message`).
+    Protocol { method: str, code: i64, message: str },
+    /// An operation exceeded its deadline.
+    Timeout { what: str },
+    /// Launching or locating the browser binary failed.
+    Launch { message: str },
+    /// Underlying WebSocket or network transport failed.
+    Transport { message: str },
+    /// Decoding or encoding a CDP JSON payload failed.
+    Json { message: str },
+    /// The browser or page connection is already closed.
+    Closed { message: str },
+    /// A requested element, frame, or field was not found.
+    NotFound { message: str },
+    /// Filesystem or OS I/O error.
+    Io { message: str },
+    /// JavaScript evaluation threw an uncaught exception.
+    Evaluation { message: str },
+    /// Page navigation failed (e.g. `net::ERR_EMPTY_RESPONSE`).
+    Navigation { message: str },
+}
+
+pub fn Error.is_protocol(e: Error) -> bool {
+    e is .Protocol { .. }
+}
+
+pub fn Error.is_timeout(e: Error) -> bool {
+    e is .Timeout { .. }
+}
+
+/// True when the error indicates a stale/destroyed execution context or detached frame,
+/// matching Puppeteer's stale-handle detection.
+pub fn Error.is_stale(e: Error) -> bool {
+    match e {
+        .Protocol { .. } => true,
+        .Evaluation { message } => {
+            message.starts_with("Execution context was destroyed")
+                || message.starts_with("Execution context is not available in detached frame")
+        },
+        _ => false,
+    }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Protocol { method, code, message } => "Protocol error ($method, $code): $message",
+        .Timeout { what } => if what.starts_with("Navigation timeout") { what.clone() } else { "TimeoutError: $what" },
+        .Launch { message } => "LaunchError: $message",
+        .Transport { message } => "TransportError: $message",
+        .Json { message } => "JsonError: $message",
+        .Closed { message } => "ClosedError: $message",
+        .NotFound { message } => "NotFound: $message",
+        .Io { message } => "IoError: $message",
+        .Evaluation { message } => "EvaluationError: $message",
+        .Navigation { message } => message.clone(),
+    }
+}
+
+/// Options for launching Chromium.
+@derive(std.Eq, std.Show)
+pub struct LaunchOptions {
+    /// Explicit path to Chrome / Chromium / chromium-headless-shell. Empty uses auto-discovery.
+    pub executable_path: str = "",
+    /// Run headless (default true).
+    pub headless: bool = true,
+    /// Extra command-line arguments passed to the browser process.
+    pub args: Vec<str> = [],
+    /// Optional user data directory path.
+    pub user_data_dir: str = "",
+    /// Startup timeout in milliseconds waiting for DevTools WebSocket URL.
+    pub timeout_ms: u64 = 30_000u64,
+}
+
+/// Navigation wait condition for `goto` / `reload`.
+@derive(std.Eq, std.Show, Copy)
+pub enum WaitUntil {
+    /// Return as soon as `Page.navigate` completes.
+    Commit,
+    /// Wait for `DOMContentLoaded`.
+    DomContentLoaded,
+    /// Wait for the `load` event.
+    Load,
+    /// Wait for `load` and then 500ms of network idle (0 inflight requests).
+    NetworkIdle0,
+    /// Wait for `load` and then 500ms with <= 2 inflight requests.
+    NetworkIdle2,
+}
+
+/// Clipping rectangle for `Page.screenshot`.
+@derive(std.Eq, std.Show, Copy)
+pub struct Clip {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scale: f64 = 1.0,
+}
+
+/// Element bounding box in CSS pixels (`ElementHandle.bounding_box`).
+@derive(std.Eq, std.Show, Copy)
+pub struct BoundingBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Options for `Page.click_with` / `ElementHandle.click`.
+@derive(std.Eq, std.Show)
+pub struct ClickOptions {
+    pub button: str = "left",
+    pub count: i64 = 1i64,
+    pub offset_x: Option<f64> = Option.None,
+    pub offset_y: Option<f64> = Option.None,
+}
+
+/// Metadata for a JavaScript `alert` / `confirm` / `prompt` / `beforeunload` dialog.
+@derive(std.Eq, std.Show)
+pub struct DialogEvent {
+    pub kind: str,
+    pub message: str,
+    pub default_value: str,
+    pub url: str,
+}
+
+/// Automatic handling policy for `Page.javascriptDialogOpening`.
+@derive(std.Eq, std.Show)
+pub enum DialogPolicy {
+    Dismiss,
+    Accept { prompt_text: str = "" },
+}
+
+/// Summary of an open CDP target (`Target.getTargets`).
+@derive(std.Eq, std.Show)
+pub struct TargetInfo {
+    pub target_id: str,
+    pub kind: str,
+    pub url: str,
+    pub browser_context_id: str,
+}
+
+/// Reference to a DOM element inside a Page (`$` / `$$`).
+@derive(std.Eq, std.Show)
+pub struct ElementHandle {
+    pub session_id: str,
+    pub object_id: str,
+}
+
+/// Options for `Page.captureScreenshot`.
+@derive(std.Eq, std.Show)
+pub struct ScreenshotOptions {
+    /// Format: `"png"`, `"jpeg"`, or `"webp"`.
+    pub format: str = "png",
+    /// Capture the full scrollable page instead of the current viewport.
+    pub full_page: bool = false,
+    /// Optional clip rectangle in CSS pixels.
+    pub clip: Option<Clip> = Option.None,
+    /// Capture beyond the current viewport (default true, matching Puppeteer).
+    pub capture_beyond_viewport: bool = true,
+    /// Hide the default white background (transparent PNG).
+    pub omit_background: bool = false,
+    /// Optional JPEG/WebP quality (0..=100; 0 = omit).
+    pub quality: u64 = 0u64,
+    /// Hint Chromium to optimize PNG/image encoding for speed (`optimizeForSpeed`).
+    pub optimize_for_speed: bool = true,
+    /// Timeout in milliseconds.
+    pub timeout_ms: u64 = 30_000u64,
+}
+
+/// A browser cookie (matching CDP `Network.Cookie` / `Network.CookieParam`).
+@derive(std.Eq, std.Show)
+pub struct Cookie {
+    pub name: str,
+    pub value: str,
+    pub domain: str = "",
+    pub path: str = "/",
+    pub url: str = "",
+    pub expires: f64 = -1.0,
+    pub size: i64 = 0i64,
+    pub http_only: bool = false,
+    pub secure: bool = false,
+    pub session: bool = true,
+    pub same_site: str = "",
+}
+
+/// An HTTP response observed on a Page.
+@derive(std.Eq, std.Show)
+pub struct HttpResponse {
+    pub request_id: str,
+    pub url: str,
+    pub status: i64,
+    pub status_text: str,
+    pub mime_type: str,
+    pub frame_id: str,
+    pub headers: Vec<(str, str)>,
+}
+
+/// An HTTP request observed on a Page.
+@derive(std.Eq, std.Show)
+pub struct HttpRequest {
+    pub request_id: str,
+    pub url: str,
+    pub method: str,
+    pub resource_type: str,
+    pub frame_id: str,
+    pub is_navigation: bool,
+    pub headers: Vec<(str, str)>,
+}
+
+/// A synthetic static HTTP response for CDP `Fetch` request interception.
+pub struct StaticResponse {
+    pub status: i64,
+    pub content_type: str,
+    pub body: Vec<u8>,
+}
+
+/// Generic declarative `Fetch` request-interception table handled immediately inside
+/// `CdpConnection` whenever Chromium emits `Fetch.requestPaused`, preventing deadlocks
+/// during `Page.navigate`, `Page.captureScreenshot`, or `Runtime.evaluate`.
+pub struct FetchRoutes {
+    /// Origin served by `routes` (e.g. `"http://prototype.invalid"`). Requests to other
+    /// HTTP(S) origins fail with `block_reason` when `block_other_origins` is true.
+    pub origin: str,
+    /// Exact pathname -> synthetic response map (e.g. `"/index.html"` -> 200 HTML).
+    pub routes: Map<str, StaticResponse>,
+    /// Status returned for unmatched paths on `origin` (e.g. 404).
+    pub fallback_status: i64 = 404i64,
+    /// Whether non-matching origins are failed with `block_reason` (true) or continued (false).
+    pub block_other_origins: bool = true,
+    /// CDP `Network.ErrorReason` for blocked requests (e.g. `"BlockedByClient"`).
+    pub block_reason: str = "BlockedByClient",
+}
+
+/// A browser frame inside a Page (`Page.frames()`), including same-process and OOPIF frames.
+@derive(std.Eq, std.Show)
+pub struct Frame {
+    pub id: str,
+    pub parent_id: str,
+    pub name: str,
+    pub url: str,
+    pub session_id: str = "",
+}
+
+/// A dedicated Web Worker attached to a Page (`Page.workers()`).
+@derive(std.Eq, std.Show)
+pub struct WebWorker {
+    pub target_id: str,
+    pub session_id: str,
+    pub url: str,
+}
+
+/// Options for `Page.pdf` (`Page.printToPDF`).
+@derive(std.Eq, std.Show)
+pub struct PdfOptions {
+    pub landscape: bool = false,
+    pub print_background: bool = false,
+    pub scale: f64 = 1.0,
+    pub paper_width: f64 = 8.5,
+    pub paper_height: f64 = 11.0,
+    pub page_ranges: str = "",
+    pub prefer_css_page_size: bool = false,
+    pub wait_for_fonts: bool = true,
+    pub timeout_ms: u64 = 30_000u64,
+}
+
+/// Options for `Page.add_script_tag`.
+@derive(std.Eq, std.Show)
+pub struct ScriptTagOptions {
+    pub url: str = "",
+    pub path: str = "",
+    pub content: str = "",
+    pub kind: str = "",
+}
+
+/// Options for `Page.add_style_tag`.
+@derive(std.Eq, std.Show)
+pub struct StyleTagOptions {
+    pub url: str = "",
+    pub path: str = "",
+    pub content: str = "",
+}
+
+/// Geographic coordinates for `Page.set_geolocation`.
+@derive(std.Eq, std.Show, Copy)
+pub struct Geolocation {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub accuracy: f64 = 0.0,
+}
+
+/// Credentials for HTTP Basic/Digest authentication (`Page.authenticate`).
+@derive(std.Eq, std.Show)
+pub struct AuthCredentials {
+    pub username: str,
+    pub password: str,
+}
+
+/// Full viewport & device emulation settings (`Page.set_viewport_options`).
+@derive(std.Eq, std.Show, Copy)
+pub struct Viewport {
+    pub width: i64,
+    pub height: i64,
+    pub device_scale_factor: f64 = 1.0,
+    pub is_mobile: bool = false,
+    pub has_touch: bool = false,
+    pub is_landscape: bool = false,
+}
+
+/// Options for `Page.wait_for_selector_with`.
+@derive(std.Eq, std.Show, Copy)
+pub struct WaitForSelectorOptions {
+    pub visible: bool = false,
+    pub hidden: bool = false,
+    pub timeout_ms: u64 = 30_000u64,
+}
+
+/// Generic transport-level request interception policy for `Page.set_intercept_policy`.
+pub enum InterceptPolicy {
+    /// Continue all requests, optionally adding/overriding or removing request headers.
+    ContinueAll { extra_headers: Vec<(str, str)> = [], remove_headers: Vec<str> = [] },
+    /// Fail requests whose `resourceType` is in `resource_types` (e.g. `["Image", "Stylesheet"]`).
+    AbortTypes { resource_types: Vec<str>, reason: str = "Failed" },
+    /// Fulfill requests whose URL ends with `url_suffix` synthetically, continuing all others.
+    RespondSuffix { url_suffix: str, status: i64 = 200i64, content_type: str = "text/plain", body: str = "" },
+}
+
+/// A paused request from `Fetch.requestPaused` when interception is enabled.
+@derive(std.Eq, std.Show)
+pub struct PausedRequest {
+    pub fetch_id: str,
+    pub request_id: str,
+    pub url: str,
+    pub method: str,
+    pub resource_type: str,
+    pub frame_id: str,
+    pub headers: Vec<(str, str)> = [],
+}
+
+/// A console message emitted by `Runtime.consoleAPICalled`.
+@derive(std.Eq, std.Show)
+pub struct ConsoleMessage {
+    pub kind: str,
+    pub text: str,
+    pub args_count: u64 = 0u64,
+}
+
+/// An uncaught JavaScript exception emitted by `Runtime.exceptionThrown`.
+@derive(std.Eq, std.Show)
+pub struct PageError {
+    pub text: str,
+}
+
+/// A remote JS object reference (`Runtime.RemoteObject`).
+@derive(std.Eq, std.Show)
+pub struct RemoteObject {
+    pub kind: str,
+    pub subtype: str,
+    pub object_id: str,
+    pub description: str,
+    pub value: std.json.Value,
+}
+
+/// A raw CDP event delivered from the browser.
+@derive(std.Eq)
+pub struct CdpEvent {
+    pub session_id: Option<str>,
+    pub method: str,
+    pub params: std.json.Value,
+    pub received_at_ns: u64 = 0u64,
+}
+
+/// Auto-waiting actionable locator (`Page.locator`).
+@derive(std.Eq, std.Show)
+pub struct Locator {
+    pub selector: str,
+    pub timeout_ms: u64 = 30_000u64,
+    /// `"visible"`, `"hidden"`, or `""` (skip visibility wait).
+    pub visibility: str = "visible",
+    pub ensure_in_viewport: bool = true,
+    pub wait_for_enabled: bool = true,
+}
+
+/// A serialized accessibility tree node (`Page.accessibility_snapshot`).
+@derive(std.Eq, std.Show)
+pub struct AxNode {
+    pub role: str,
+    pub name: str = "",
+    pub value: str = "",
+    pub description: str = "",
+    pub url: str = "",
+    pub haspopup: str = "",
+    pub checked: str = "",
+    pub level: i64 = 0i64,
+    pub focused: bool = false,
+    pub readonly: bool = false,
+    pub disabled: bool = false,
+    pub selected: bool = false,
+    pub expanded: Option<bool> = Option.None,
+    pub multiline: bool = false,
+    pub children: Vec<AxNode> = [],
+}
+
+/// A half-open byte/char range `[start, end)` covered during JS/CSS execution.
+@derive(std.Eq, std.Show, Copy)
+pub struct CoverageRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// A JS or CSS coverage report entry (`stop_js_coverage` / `stop_css_coverage`).
+@derive(std.Eq, std.Show)
+pub struct CoverageEntry {
+    pub url: str,
+    pub text: str,
+    pub ranges: Vec<CoverageRange>,
+}
+
+/// Options for `Page.start_js_coverage`.
+@derive(std.Eq, std.Show, Copy)
+pub struct JsCoverageOptions {
+    pub reset_on_navigation: bool = true,
+    pub report_anonymous_scripts: bool = false,
+    pub use_block_coverage: bool = true,
+}
+
+/// Options for `Page.start_css_coverage`.
+@derive(std.Eq, std.Show, Copy)
+pub struct CssCoverageOptions {
+    pub reset_on_navigation: bool = true,
+}
+
+/// Options for `Page.tracing_start`.
+@derive(std.Eq, std.Show)
+pub struct TracingOptions {
+    pub path: str = "",
+    pub screenshots: bool = false,
+    pub categories: Vec<str> = [],
+}
+
+/// Intercepted CDP drag payload (`Input.DragData` JSON) from `ElementHandle.drag`.
+@derive(std.Eq, std.Show)
+pub struct DragData {
+    pub raw_json: str,
+}
+
+/// A dedicated raw Chrome DevTools Protocol session (`Page.create_cdp_session`).
+@derive(std.Eq, std.Show)
+pub struct CdpSession {
+    pub session_id: str,
+    pub target_id: str,
+    pub detached: bool = false,
+}
+
+/// Network throttling / offline emulation parameters (`Page.emulate_network_conditions`).
+@derive(std.Eq, std.Show, Copy)
+pub struct NetworkConditions {
+    pub offline: bool = false,
+    /// Download throughput in bytes/sec (`-1.0` = disabled).
+    pub download: f64 = -1.0,
+    /// Upload throughput in bytes/sec (`-1.0` = disabled).
+    pub upload: f64 = -1.0,
+    /// Minimum round-trip latency in ms.
+    pub latency: f64 = 0.0,
+}
+
+/// Preset matching Puppeteer's `PredefinedNetworkConditions['Slow 3G']`.
+pub fn NetworkConditions.slow_3g() -> NetworkConditions {
+    NetworkConditions {
+        offline: false,
+        download: 500.0 * 1000.0 / 8.0 * 0.8,
+        upload: 500.0 * 1000.0 / 8.0 * 0.8,
+        latency: 400.0 * 5.0,
+    }
+}
+
+/// Preset matching Puppeteer's `PredefinedNetworkConditions['Fast 3G']`.
+pub fn NetworkConditions.fast_3g() -> NetworkConditions {
+    NetworkConditions {
+        offline: false,
+        download: 1.6 * 1000.0 * 1000.0 / 8.0 * 0.9,
+        upload: 750.0 * 1000.0 / 8.0 * 0.9,
+        latency: 150.0 * 3.75,
+    }
+}
+
+/// Emulated user idle & screen lock state (`Page.emulate_idle_state`).
+@derive(std.Eq, std.Show, Copy)
+pub struct IdleState {
+    pub is_user_active: bool,
+    pub is_screen_unlocked: bool,
+}
+
+// --- JSON encoding/decoding helpers ---
+
+/// Encodes a string as a JSON string literal (`"..."`).
+pub fn json_str(s: str) -> str {
+    std.json.encode(s)
+}
+
+/// Appends `"key":value` to a JSON object buffer (adding a leading comma if `first` is false).
+pub fn push_field(mut out: std.bytes.Bytes, mut first: bool, key: str, raw_value: str) {
+    if !first {
+        out.push_byte(',')
+    }
+    first = false
+    out.push_str(std.json.encode(key))
+    out.push_byte(':')
+    out.push_str(raw_value)
+}
+
+/// Reads a string field from a JSON object, returning `fallback` if absent or non-string.
+pub fn val_str(v: std.json.Value, key: str, fallback: str = "") -> str {
+    if v.get_view(key) is .Some(field) {
+        if field.as_str() is .Some(s) {
+            return s
+        }
+    }
+    fallback.clone()
+}
+
+/// Reads an i64 field from a JSON object, returning `fallback` if absent or non-integer.
+pub fn val_i64(v: std.json.Value, key: str, fallback: i64 = 0i64) -> i64 {
+    if v.get_view(key) is .Some(field) {
+        if field.as_i64() is .Some(n) {
+            return n
+        }
+    }
+    fallback
+}
+
+/// Reads a u64 field from a JSON object, returning `fallback` if absent or non-u64.
+pub fn val_u64(v: std.json.Value, key: str, fallback: u64 = 0u64) -> u64 {
+    if v.get_view(key) is .Some(field) {
+        if field.as_u64() is .Some(n) {
+            return n
+        }
+    }
+    fallback
+}
+
+/// Reads an f64 field from a JSON object, returning `fallback` if absent or non-number.
+pub fn val_f64(v: std.json.Value, key: str, fallback: f64 = 0.0) -> f64 {
+    if v.get_view(key) is .Some(field) {
+        if field.as_f64() is .Some(n) {
+            return n
+        }
+    }
+    fallback
+}
+
+/// Reads a bool field from a JSON object, returning `fallback` if absent or non-bool.
+pub fn val_bool(v: std.json.Value, key: str, fallback: bool = false) -> bool {
+    if v.get_view(key) is .Some(field) {
+        if field.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    fallback
+}
+
+/// Reads headers object `{ "k": "v", ... }` into a Vec of `(str, str)`.
+pub fn val_headers(v: std.json.Value, key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if v.get_view(key) is .Some(obj) {
+        match obj {
+            .Object { keys, values } => {
+                let n: u64 = keys.len()
+                for i in 0..n {
+                    let k: str = keys[i].clone()
+                    let val: str = values[i].as_str() ?? ""
+                    out.push((move k, move val))
+                }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Computes a monotonic nanosecond deadline `timeout_ms` milliseconds from now.
+pub fn deadline_from_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let delta_ns: u64 = timeout_ms * 1_000_000u64
+    now + delta_ns
+}

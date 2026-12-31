@@ -1,0 +1,53 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/console.test.ts
+
+test "upstream console: log primitives, null/undefined, Error first line, trace/dir/warn/error, promise" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            p.clear_events()
+            let _ = p.evaluate(mut b, "console.log('hello', 5, {foo: 'bar'})")?
+            p.process_events(mut b)
+            assert p.console_messages.len() == 1u64
+            assert p.console_messages[0].kind == "log"
+            assert p.console_messages[0].args_count == 3u64
+            assert p.console_messages[0].text.contains("hello 5")
+
+            // null and undefined included in text()
+            p.clear_events()
+            let _ = p.evaluate(mut b, "console.log('hello', null, undefined)")?
+            p.process_events(mut b)
+            assert p.console_messages.len() == 1u64
+            assert p.console_messages[0].text == "hello null undefined"
+            assert p.console_messages[0].args_count == 3u64
+
+            // Error instance -> first line of error message only
+            p.clear_events()
+            let _ = p.evaluate(mut b, "console.log(new Error('test error\\nsecond line'))")?
+            p.process_events(mut b)
+            assert p.console_messages.len() == 1u64
+            assert p.console_messages[0].text == "Error: test error"
+
+            // trace, dir, warn, error
+            p.clear_events()
+            let _ = p.evaluate(mut b, "(() => { console.trace('t1'); console.dir('d1'); console.warn('w1'); console.error('e1'); })()")?
+            p.process_events(mut b)
+            assert p.console_messages.len() == 4u64
+            assert p.console_messages[0].kind == "trace" && p.console_messages[0].text == "t1"
+            assert p.console_messages[1].kind == "dir" && p.console_messages[1].text == "d1"
+            assert p.console_messages[2].kind == "warning" || p.console_messages[2].kind == "warn"
+            assert p.console_messages[2].text == "w1"
+            assert p.console_messages[3].kind == "error" && p.console_messages[3].text == "e1"
+
+            // script call right after navigation
+            p.clear_events()
+            let _ = p.goto(mut b, "data:text/html,<!DOCTYPE html><script>console.log('SOME_LOG_MESSAGE');</script>")?
+            p.process_events(mut b)
+            let saw: bool = false
+            for m in p.console_messages {
+                if m.text == "SOME_LOG_MESSAGE" { saw = true }
+            }
+            assert saw
+        }?
+    }
+}

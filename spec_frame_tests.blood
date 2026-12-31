@@ -1,0 +1,69 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/frame.test.ts
+
+test "upstream frame: nested-frames.html tree order, names, URLs, and child Frame.evaluate" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/frames/nested-frames.html")?
+            let fs: Vec<Frame> = p.frames(mut b)?
+            assert fs.len() == 5u64
+            assert fs[0].url == "$prefix/frames/nested-frames.html"
+            assert fs[1].name == "2frames"
+            assert fs[1].url == "$prefix/frames/two-frames.html"
+            assert fs[2].name == "uno"
+            assert fs[2].url == "$prefix/frames/frame.html"
+            assert fs[3].name == "dos"
+            assert fs[3].url == "$prefix/frames/frame.html"
+            assert fs[4].name == "aframe"
+            assert fs[4].url == "$prefix/frames/frame.html"
+
+            // Evaluate inside child frames
+            let uno_name: str = fs[2].evaluate(mut p, mut b, "window.name")?.as_str() ?? ""
+            let dos_name: str = fs[3].evaluate(mut p, mut b, "window.name")?.as_str() ?? ""
+            assert uno_name == "uno"
+            assert dos_name == "dos"
+        }?
+    }
+}
+
+test "upstream frame: dynamic attach, detach, and detached Frame.evaluate throws exact error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            let _ = p.evaluate(mut b, "new Promise(res => { const f = document.createElement('iframe'); f.id = 'frame1'; f.name = 'frame1'; f.src = ${json_str("$prefix/empty.html")}; f.onload = () => res(true); document.body.appendChild(f); })")?
+
+            let fs: Vec<Frame> = p.frames(mut b)?
+            assert fs.len() == 2u64
+            let child: Frame = fs[1].clone()
+            assert !child.is_detached(mut p, mut b)?
+            assert (child.evaluate(mut p, mut b, "6 * 7")?.as_i64() ?? 0i64) == 42i64
+
+            let _ = p.evaluate(mut b, "document.getElementById('frame1').remove()")?
+            assert child.is_detached(mut p, mut b)?
+
+            let res: std.Result<std.json.Value, Error> = try {
+                std.Result.Ok(child.evaluate(mut p, mut b, "7 * 8")?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            let .Err(err) = res else { fail Error.Evaluation { message: "expected detached frame error" } }
+            assert err.message().contains("Attempted to use detached Frame")
+        }?
+    }
+}
+
+test "upstream frame: history.pushState and history.replaceState update page.url()" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            let _ = p.evaluate(mut b, "history.pushState({}, '', '/pushed.html')")?
+            p.process_events(mut b)
+            assert p.url() == "$prefix/pushed.html"
+
+            let _ = p.evaluate(mut b, "history.replaceState({}, '', '/replaced.html')")?
+            p.process_events(mut b)
+            assert p.url() == "$prefix/replaced.html"
+        }?
+    }
+}

@@ -1,0 +1,83 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/{worker,oopif,page}.test.ts
+
+test "upstream worker: Page.workers discovers dedicated worker, evaluates inside it, and clears on navigation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/worker/worker.html")?
+            // Wait until worker posts its console message (meaning workerFunction is defined)
+            let deadline: u64 = deadline_from_ms(5_000u64)
+            loop {
+                p.process_events(mut b)
+                let ready: bool = false
+                for m in p.console_messages {
+                    if m.text.contains("workerFunction") { ready = true }
+                }
+                if ready && !p.workers(mut b).is_empty() { break }
+                if std.sys.Clock.now() >= deadline {
+                    fail Error.Timeout { what: "waiting for worker" }
+                }
+                let _ = b.conn.pump(50u64)?
+            }
+            let ws: Vec<WebWorker> = p.workers(mut b)
+            assert ws.len() == 1u64
+            assert ws[0].url.contains("worker.js")
+
+            let res: str = ws[0].evaluate(mut b, "globalThis.workerFunction()")?.as_str() ?? ""
+            assert res == "worker function result"
+
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            let _ = b.conn.pump(50u64)?
+            p.process_events(mut b)
+            assert p.workers(mut b).is_empty()
+        }?
+    }
+}
+
+test "upstream oopif: cross-origin iframe (127.0.0.1 inside localhost) attaches and evaluates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            // Cross-origin URL on the same test server (localhost vs 127.0.0.1)
+            let cross: str = prefix.replace("localhost", "127.0.0.1")
+            let _ = p.evaluate(mut b, "new Promise(res => { const f = document.createElement('iframe'); f.id = 'oop'; f.name = 'oop'; f.src = ${json_str("$cross/empty.html")}; f.onload = () => res(true); document.body.appendChild(f); })")?
+            let _ = b.conn.pump(100u64)?
+            p.process_events(mut b)
+
+            let fs: Vec<Frame> = p.frames(mut b)?
+            assert fs.len() == 2u64
+            let child: Frame = fs[1].clone()
+            assert child.url == "$cross/empty.html"
+            let href: str = child.evaluate(mut p, mut b, "location.href")?.as_str() ?? ""
+            assert href == "$cross/empty.html"
+        }?
+    }
+}
+
+test "upstream popup: window.open creates popup target in same context and Browser.attach_target drives it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            let _ = p.evaluate(mut b, "(() => { window.open(${json_str("$prefix/title.html")}); return true; })()")?
+            let deadline: u64 = deadline_from_ms(5_000u64)
+            let popup_tid: str = ""
+            loop {
+                let ts: Vec<TargetInfo> = b.targets()?
+                for t in ts {
+                    if t.kind == "page" && t.target_id != p.target_id && t.url.contains("title.html") {
+                        popup_tid = t.target_id.clone()
+                    }
+                }
+                if !popup_tid.is_empty() { break }
+                if std.sys.Clock.now() >= deadline {
+                    fail Error.Timeout { what: "waiting for popup target" }
+                }
+                let _ = b.conn.pump(50u64)?
+            }
+            let popup: Page = b.attach_target(popup_tid, p.context_id)?
+            assert popup.title(mut b)? == "Woof-Woof"
+            b.close_page(popup)?
+        }?
+    }
+}

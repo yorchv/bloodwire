@@ -1,0 +1,174 @@
+namespace bloodwire
+
+/// Evaluates a JavaScript expression inside this Frame's main execution context
+/// (works for main frame, same-process child iframes, and out-of-process OOPIF iframes).
+/// Fails with `"Attempted to use detached Frame"` if the frame is no longer attached.
+pub fn Frame.evaluate(
+    f: Frame,
+    mut p: Page,
+    mut b: Browser,
+    expression: str,
+    timeout_ms: u64 = 30_000u64,
+) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if f.is_detached(mut p, mut b)? {
+        fail Error.Evaluation { message: "Attempted to use detached Frame '${f.id}'." }
+    }
+    p.process_events(mut b)
+    let tagged: str = "$expression\n//# sourceURL=pptr:evaluate\n"
+    let target_sid: str = if !f.session_id.is_empty() { f.session_id.clone() } else { p.session_id.clone() }
+
+    let params: str = if target_sid != p.session_id {
+        // Out-of-process iframe (OOPIF): its CDP session owns its main world directly.
+        "{\"expression\":${json_str(tagged)},\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true}"
+    } else {
+        match p.frame_context_id(f.id) {
+            .Some(cid) => "{\"expression\":${json_str(tagged)},\"contextId\":$cid,\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true}",
+            .None => {
+                if f.id == p.main_frame_id {
+                    "{\"expression\":${json_str(tagged)},\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true}"
+                } else {
+                    let world: std.json.Value = p.send(mut b, "Page.createIsolatedWorld", "{\"frameId\":${json_str(f.id)},\"worldName\":\"pptr_frame\"}")?
+                    let cid: i64 = val_i64(world, "executionContextId", 0i64)
+                    "{\"expression\":${json_str(tagged)},\"contextId\":$cid,\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true}"
+                }
+            },
+        }
+    }
+    let res: std.json.Value = b.conn.send(Option.Some(move target_sid), "Runtime.evaluate", params, timeout_ms) catch {
+        e => fail normalize_eval_error(move e),
+    }
+    p.process_events(mut b)
+    if res.get_view("exceptionDetails") is .Some(ex) {
+        fail Error.Evaluation { message: format_exception_details(ex) }
+    }
+    if res.get_view("result") is .Some(obj) {
+        let val: std.json.Value = obj.get("value") catch {
+            std.NotFound {} => std.json.Value.Null,
+        }
+        return val
+    }
+    std.json.Value.Null
+}
+
+/// Returns true if this Frame is no longer present in the Page's frame tree.
+pub fn Frame.is_detached(f: Frame, mut p: Page, mut b: Browser) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let fs: Vec<Frame> = p.frames(mut b)?
+    for cur in fs {
+        if cur.id == f.id {
+            return false
+        }
+    }
+    true
+}
+
+/// Queries the first element matching `selector` inside this Frame (`frame.$`).
+pub fn Frame.query_selector(f: Frame, mut p: Page, mut b: Browser, selector: str) -> Option<ElementHandle>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if f.is_detached(mut p, mut b)? {
+        fail Error.Evaluation { message: "Attempted to use detached Frame '${f.id}'." }
+    }
+    let expr: str = if selector.starts_with("xpath/") {
+        let xp: str = selector[6..selector.len()].clone()
+        "(() => { const r = document.evaluate(${json_str(xp)}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null); return r.singleNodeValue; })()\n//# sourceURL=pptr:evaluate\n"
+    } else {
+        "document.querySelector(${json_str(selector)})\n//# sourceURL=pptr:evaluate\n"
+    }
+    let target_sid: str = if !f.session_id.is_empty() { f.session_id.clone() } else { p.session_id.clone() }
+    let params: str = if target_sid != p.session_id {
+        "{\"expression\":${json_str(expr)},\"returnByValue\":false}"
+    } else {
+        match p.frame_context_id(f.id) {
+            .Some(cid) => "{\"expression\":${json_str(expr)},\"contextId\":$cid,\"returnByValue\":false}",
+            .None => "{\"expression\":${json_str(expr)},\"returnByValue\":false}",
+        }
+    }
+    let res: std.json.Value = b.conn.send(Option.Some(target_sid.clone()), "Runtime.evaluate", params)?
+    p.process_events(mut b)
+    if res.get_view("result") is .Some(obj) {
+        let oid: str = val_str(obj, "objectId")
+        let sub: str = val_str(obj, "subtype")
+        if !oid.is_empty() && sub != "null" {
+            return Option.Some(ElementHandle { session_id: move target_sid, object_id: move oid })
+        }
+    }
+    Option.None
+}
+
+/// Evaluates a JavaScript expression inside this `WebWorker`'s execution context.
+pub fn WebWorker.evaluate(
+    w: WebWorker,
+    mut b: Browser,
+    expression: str,
+    timeout_ms: u64 = 30_000u64,
+) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let tagged: str = "$expression\n//# sourceURL=pptr:evaluate\n"
+    let params: str = "{\"expression\":${json_str(tagged)},\"returnByValue\":true,\"awaitPromise\":true}"
+    let res: std.json.Value = b.conn.send(Option.Some(w.session_id.clone()), "Runtime.evaluate", params, timeout_ms) catch {
+        e => fail normalize_eval_error(move e),
+    }
+    if res.get_view("exceptionDetails") is .Some(ex) {
+        fail Error.Evaluation { message: format_exception_details(ex) }
+    }
+    if res.get_view("result") is .Some(obj) {
+        let val: std.json.Value = obj.get("value") catch {
+            std.NotFound {} => std.json.Value.Null,
+        }
+        return val
+    }
+    std.json.Value.Null
+}
+
+/// Recursively flattens a CDP `Page.FrameTree` node into `out` in depth-first order.
+pub fn collect_frame_tree(node: std.json.Value, session_id: str, mut out: Vec<Frame>) {
+    if node.get_view("frame") is .Some(fr) {
+        let fid: str = val_str(fr, "id")
+        let base_url: str = val_str(fr, "url")
+        let frag: str = val_str(fr, "urlFragment")
+        let full_url: str = if !frag.is_empty() && !base_url.contains("#") {
+            "$base_url$frag"
+        } else {
+            move base_url
+        }
+        let exists: bool = false
+        for i in 0..out.len() {
+            if out[i].id == fid {
+                exists = true
+                // Upgrade existing placeholder entry with real OOPIF session/url
+                out[i].session_id = session_id.clone()
+                if !full_url.is_empty() {
+                    out[i].url = full_url.clone()
+                }
+            }
+        }
+        if !exists {
+            out.push(Frame {
+                id: move fid,
+                parent_id: val_str(fr, "parentId"),
+                name: val_str(fr, "name"),
+                url: move full_url,
+                session_id: session_id.clone(),
+            })
+        }
+    }
+    if node.get_view("childFrames") is .Some(children) {
+        match children {
+            .List { items } => {
+                for i in 0..items.len() {
+                    collect_frame_tree(items[i], session_id, mut out)
+                }
+            },
+            _ => (),
+        }
+    }
+}

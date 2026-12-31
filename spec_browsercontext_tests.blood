@@ -1,0 +1,52 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/browsercontext.test.ts
+
+test "upstream browsercontext: default context, create/dispose, and close belonging targets" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_browser(Map.new()) { _prefix, mut b =>
+            let base_ctxs: Vec<str> = b.browser_contexts()?
+            assert base_ctxs.len() >= 1u64
+            let base_pages: u64 = b.pages_count()?
+
+            let ctx: str = b.create_context()?
+            assert b.browser_contexts()?.len() == base_ctxs.len() + 1u64
+
+            let _p: Page = b.new_page(Option.Some(ctx.clone()))?
+            assert b.pages_count()? == base_pages + 1u64
+            assert b.pages_count(Option.Some(ctx.clone()))? == 1u64
+
+            b.dispose_context(ctx)?
+            assert b.browser_contexts()?.len() == base_ctxs.len()
+            assert b.pages_count()? == base_pages
+        }?
+    }
+}
+
+test "upstream browsercontext: isolate localStorage and cookies across contexts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_browser(Map.new()) { prefix, mut b =>
+            let empty: str = "$prefix/empty.html"
+            let c1: str = b.create_context()?
+            let c2: str = b.create_context()?
+            assert b.pages_count(Option.Some(c1.clone()))? == 0u64
+            assert b.pages_count(Option.Some(c2.clone()))? == 0u64
+
+            let p1: Page = b.new_page(Option.Some(c1.clone()))?
+            let _ = p1.goto(mut b, empty)?
+            let _ = p1.evaluate(mut b, "(() => { localStorage.setItem('name', 'page1'); document.cookie = 'name=page1'; })()")?
+
+            let p2: Page = b.new_page(Option.Some(c2.clone()))?
+            let _ = p2.goto(mut b, empty)?
+            let _ = p2.evaluate(mut b, "(() => { localStorage.setItem('name', 'page2'); document.cookie = 'name=page2'; })()")?
+
+            assert (p1.evaluate(mut b, "localStorage.getItem('name')")?.as_str() ?? "") == "page1"
+            assert (p1.evaluate(mut b, "document.cookie")?.as_str() ?? "") == "name=page1"
+            assert (p2.evaluate(mut b, "localStorage.getItem('name')")?.as_str() ?? "") == "page2"
+            assert (p2.evaluate(mut b, "document.cookie")?.as_str() ?? "") == "name=page2"
+
+            b.dispose_context(c1)?
+            b.dispose_context(c2)?
+        }?
+    }
+}

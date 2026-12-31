@@ -1,0 +1,184 @@
+namespace bloodwire
+
+// Ported from upstream puppeteer/puppeteer test/src/navigation.test.ts
+
+test "upstream navigation: Page.goto should work" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let empty: str = "$prefix/empty.html"
+            let resp: Option<HttpResponse> = p.goto(mut b, empty)?
+            assert resp.is_some()
+            assert p.url() == empty
+        }?
+    }
+}
+
+test "upstream navigation: Page.goto should work with anchor navigation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let empty: str = "$prefix/empty.html"
+            let _ = p.goto(mut b, empty)?
+            assert p.url() == empty
+            let _ = p.goto(mut b, "$empty#foo", WaitUntil.Load, 5_000u64)?
+            assert p.url() == "$empty#foo"
+            let _ = p.goto(mut b, "$empty#bar", WaitUntil.Load, 5_000u64)?
+            assert p.url() == "$empty#bar"
+        }?
+    }
+}
+
+test "upstream navigation: Page.goto should work with redirects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let routes: Map<str, SpecRoute> = Map.new()
+        routes.insert("/redirect/1.html", SpecRoute.Redirect { to: "/redirect/2.html" })
+        routes.insert("/redirect/2.html", SpecRoute.Redirect { to: "/empty.html" })
+        with_spec_page(move routes) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/redirect/1.html")?
+            assert p.url() == "$prefix/empty.html"
+        }?
+    }
+}
+
+test "upstream navigation: Page.goto should navigate to about:blank and return None" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            let resp: Option<HttpResponse> = p.goto(mut b, "about:blank")?
+            assert resp.is_none()
+            assert p.url() == "about:blank"
+        }?
+    }
+}
+
+test "upstream navigation: Page.goto returns response when page changes URL after load (historyapi)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let resp: Option<HttpResponse> = p.goto(mut b, "$prefix/historyapi.html")?
+            let .Some(r) = resp else { fail Error.NotFound { message: "expected response" } }
+            assert r.status == 200i64
+        }?
+    }
+}
+
+test "upstream navigation: Page.goto returns response on historyapi-replaceState with networkidle2" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let url: str = "$prefix/historyapi-replaceState.html"
+            let resp: Option<HttpResponse> = p.goto(mut b, url, WaitUntil.NetworkIdle2)?
+            let .Some(r) = resp else { fail Error.NotFound { message: "expected response" } }
+            assert r.status == 200i64
+            assert p.url() == url
+        }?
+    }
+}
+
+test "upstream navigation: Page.goto should work when subframe returns 204" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let routes: Map<str, SpecRoute> = Map.new()
+        routes.insert("/frames/frame.html", SpecRoute.Respond { status: 204u16, reason: "No Content", headers: [], body: "" })
+        with_spec_page(move routes) { prefix, mut b, mut p =>
+            let resp: Option<HttpResponse> = p.goto(mut b, "$prefix/frames/one-frame.html")?
+            let .Some(r) = resp else { fail Error.NotFound { message: "expected response" } }
+            assert r.status == 200i64
+        }?
+    }
+}
+
+test "upstream navigation: Page.goto should fail on 204 and keep previous URL" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let routes: Map<str, SpecRoute> = Map.new()
+        routes.insert("/204.html", SpecRoute.Respond { status: 204u16, reason: "No Content", headers: [], body: "" })
+        with_spec_page(move routes) { prefix, mut b, mut p =>
+            let empty: str = "$prefix/empty.html"
+            let _ = p.goto(mut b, empty)?
+            let res: std.Result<Option<HttpResponse>, Error> = try {
+                std.Result.Ok(p.goto(mut b, "$prefix/204.html", WaitUntil.Load, 5_000u64)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            let .Err(err) = res else { fail Error.Navigation { message: "expected 204 goto to fail" } }
+            assert err.message().contains("net::ERR_ABORTED")
+            assert p.url() == empty
+            let href: str = p.evaluate(mut b, "location.href")?.as_str() ?? ""
+            assert href == empty
+        }?
+    }
+}
+
+test "upstream navigation: Page.goto waitUntil domcontentloaded, networkidle0, networkidle2" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let r1: Option<HttpResponse> = p.goto(mut b, "$prefix/empty.html", WaitUntil.DomContentLoaded)?
+            assert (r1 ?? HttpResponse { request_id: "", url: "", status: 0i64, status_text: "", mime_type: "", frame_id: "", headers: [] }).status == 200i64
+            let r2: Option<HttpResponse> = p.goto(mut b, "$prefix/frames/one-frame.html", WaitUntil.NetworkIdle0)?
+            assert (r2 ?? HttpResponse { request_id: "", url: "", status: 0i64, status_text: "", mime_type: "", frame_id: "", headers: [] }).status == 200i64
+            let r3: Option<HttpResponse> = p.goto(mut b, "$prefix/empty.html", WaitUntil.NetworkIdle2)?
+            assert (r3 ?? HttpResponse { request_id: "", url: "", status: 0i64, status_text: "", mime_type: "", frame_id: "", headers: [] }).status == 200i64
+        }?
+    }
+}
+
+test "upstream navigation: Page.goto should fail on bad url" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { _prefix, mut b, mut p =>
+            let res: std.Result<Option<HttpResponse>, Error> = try {
+                std.Result.Ok(p.goto(mut b, "asdfasdf", WaitUntil.Load, 5_000u64)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            assert res.is_err()
+        }?
+    }
+}
+
+test "upstream navigation: Page.goto recovers after network error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let routes: Map<str, SpecRoute> = Map.new()
+        routes.insert("/network-error", SpecRoute.DestroySocket)
+        with_spec_page(move routes) { prefix, mut b, mut p =>
+            let bad: std.Result<Option<HttpResponse>, Error> = try {
+                std.Result.Ok(p.goto(mut b, "$prefix/network-error", WaitUntil.Load, 5_000u64)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            assert bad.is_err()
+            let ok_resp: Option<HttpResponse> = p.goto(mut b, "$prefix/grid.html")?
+            let .Some(r) = ok_resp else { fail Error.NotFound { message: "expected grid response" } }
+            assert r.status == 200i64
+        }?
+    }
+}
+
+test "upstream navigation: Page.reload preserves history.replaceState in beforeunload" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+            let _ = p.evaluate(mut b, "(() => { globalThis.beforeReload = true; window.addEventListener('beforeunload', () => { history.replaceState({scroll: 0}, '', window.location.href); }); })()")?
+            let resp: Option<HttpResponse> = p.reload(mut b)?
+            let .Some(r) = resp else { fail Error.NotFound { message: "expected reload response" } }
+            assert r.status >= 200i64 && r.status < 300i64
+            let flag: std.json.Value = p.evaluate(mut b, "globalThis.beforeReload === undefined")?
+            assert flag.as_bool() ?? false
+            let scroll: i64 = p.evaluate(mut b, "history.state && history.state.scroll")?.as_i64() ?? -1i64
+            assert scroll == 0i64
+        }?
+    }
+}
+
+test "upstream navigation: Page.go_back and Page.go_forward" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_spec_page(Map.new()) { prefix, mut b, mut p =>
+            let empty: str = "$prefix/empty.html"
+            let grid: str = "$prefix/grid.html"
+            let _ = p.goto(mut b, empty)?
+            let _ = p.goto(mut b, grid)?
+            assert p.url() == grid
+            let _ = p.go_back(mut b)?
+            assert p.url() == empty
+            let _ = p.go_forward(mut b)?
+            assert p.url() == grid
+            let no_fwd: Option<HttpResponse> = p.go_forward(mut b)?
+            assert no_fwd.is_none()
+        }?
+    }
+}
