@@ -283,3 +283,48 @@ pub fn Page.wait_for_frame(
         let _ = b.conn.pump(std.num.min(std.num.max(rem_ms, 1u64), 50u64))?
     }
 }
+
+/// Sets deterministic microphone/camera media access on this page (`Granted`, `Denied`, or
+/// `Prompt`). Installs or updates a new-document + live-document `getUserMedia`/`permissions.query`
+/// guard so `Denied` rejects with `NotAllowedError` even under `LaunchOptions.fake_media = true`
+/// on `chromium-headless-shell`. Also updates CDP `Browser.setPermission` when the page has an
+/// `http://` or `https://` origin.
+pub fn Page.set_media_access(
+    mut p: Page,
+    mut b: Browser,
+    audio: PermissionState = PermissionState.Granted,
+    video: PermissionState = PermissionState.Granted,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let origin: str = page_origin(p.current_url)
+    if !origin.is_empty() {
+        let _ = try {
+            b.set_permission(origin, "microphone", audio, p.context_id)?
+            b.set_permission(origin, "camera", video, p.context_id)?
+            true
+        } catch {
+            Error.Protocol { .. } | Error.Timeout { .. } | Error.Transport { .. } | Error.Closed { .. } | Error.Json { .. } | Error.Launch { .. } | Error.NotFound { .. } | Error.Io { .. } | Error.Evaluation { .. } | Error.Navigation { .. } => false,
+        }
+    }
+    let pol: MediaAccessPolicy = MediaAccessPolicy {
+        audio,
+        audio_origin: "",
+        video,
+        video_origin: "",
+    }
+    apply_media_guard_to_session(mut b, p.session_id, pol)?
+}
+
+priv fn page_origin(url: str) -> str {
+    let scheme_end: u64 = if url.starts_with("https://") {
+        8u64
+    } else if url.starts_with("http://") {
+        7u64
+    } else {
+        return ""
+    }
+    let slash: u64 = url.find_from("/", scheme_end) catch { std.NotFound {} => url.len() }
+    url[0..slash].clone()
+}

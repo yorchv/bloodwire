@@ -2,7 +2,7 @@ namespace bloodwire
 
 /// Version of the bloodwire library.
 pub fn version() -> str {
-    "0.1.1"
+    "0.2.0"
 }
 
 /// All errors produced by bloodwire.
@@ -79,6 +79,33 @@ pub struct LaunchOptions {
     pub user_data_dir: str = "",
     /// Startup timeout in milliseconds waiting for DevTools WebSocket URL.
     pub timeout_ms: u64 = 30_000u64,
+    /// Enable synthetic audio/video devices and fake media UI for headless capture.
+    pub fake_media: bool = false,
+    /// Path to a `.wav` file fed to Chromium's synthetic microphone (`--use-file-for-fake-audio-capture`).
+    pub fake_audio_capture_path: str = "",
+    /// Path to a `.y4m`/`.mjpeg` file fed to Chromium's synthetic camera (`--use-file-for-fake-video-capture`).
+    pub fake_video_capture_path: str = "",
+    /// Allow programmatic `<audio>`/`<video>` playback without a user gesture (`--autoplay-policy=no-user-gesture-required`).
+    pub autoplay_no_gesture: bool = false,
+    /// Plain `http://` origins to treat as secure contexts (`--unsafely-treat-insecure-origin-as-secure`).
+    pub insecure_origins_as_secure: Vec<str> = [],
+}
+
+/// Permission state for `Browser.set_permission` and `Page.set_media_access`.
+@derive(std.Eq, std.Show, Copy)
+pub enum PermissionState {
+    Granted,
+    Denied,
+    Prompt,
+}
+
+/// Formats a `PermissionState` as its CDP `PermissionSetting` string (`"granted"`, `"denied"`, `"prompt"`).
+pub fn PermissionState.as_cdp(s: PermissionState) -> str {
+    match s {
+        .Granted => "granted",
+        .Denied => "denied",
+        .Prompt => "prompt",
+    }
 }
 
 /// Navigation wait condition for `goto` / `reload`.

@@ -43,6 +43,66 @@ pub fn parse_ws_url(stderr_text: str) -> Option<str> {
     }
 }
 
+/// Builds the Chromium CLI argument list for `opts` (excluding `--user-data-dir`).
+priv fn build_launch_flags(exe: str, opts: LaunchOptions) -> Vec<str> {
+    let flags: Vec<str> = []
+    let is_headless_shell: bool = exe.contains("headless-shell")
+    if opts.headless && !is_headless_shell {
+        flags.push("--headless=new")
+    }
+    flags.push("--remote-debugging-port=0")
+    flags.push("--allow-pre-commit-input")
+    flags.push("--no-first-run")
+    flags.push("--no-default-browser-check")
+    flags.push("--disable-background-networking")
+    flags.push("--disable-breakpad")
+    flags.push("--disable-crash-reporter")
+    flags.push("--disable-default-apps")
+    flags.push("--disable-extensions")
+    flags.push("--disable-sync")
+    flags.push("--disable-translate")
+    flags.push("--metrics-recording-only")
+    flags.push("--mute-audio")
+    flags.push("--hide-scrollbars")
+    flags.push("--disable-background-timer-throttling")
+    flags.push("--disable-backgrounding-occluded-windows")
+    flags.push("--disable-renderer-backgrounding")
+    flags.push("--disable-ipc-flooding-protection")
+    flags.push("--disable-component-update")
+    flags.push("--disable-domain-reliability")
+    flags.push("--disable-client-side-phishing-detection")
+    flags.push("--disable-hang-monitor")
+    flags.push("--disable-popup-blocking")
+    flags.push("--disable-prompt-on-repost")
+    flags.push("--disable-features=Translate,AcceptCHFrame,MediaRouter,OptimizationHints,CalculateNativeWinOcclusion,ProcessPerSiteUpToMainFrameThreshold,IsolateSandboxedIframes")
+    flags.push("--password-store=basic")
+    flags.push("--use-mock-keychain")
+    flags.push("--no-service-autorun")
+    let need_fake_device: bool = opts.fake_media
+        || !opts.fake_audio_capture_path.is_empty()
+        || !opts.fake_video_capture_path.is_empty()
+    if need_fake_device {
+        flags.push("--use-fake-device-for-media-stream")
+    }
+    if opts.fake_media {
+        flags.push("--use-fake-ui-for-media-stream")
+    }
+    if !opts.fake_audio_capture_path.is_empty() {
+        flags.push("--use-file-for-fake-audio-capture=${opts.fake_audio_capture_path}")
+    }
+    if !opts.fake_video_capture_path.is_empty() {
+        flags.push("--use-file-for-fake-video-capture=${opts.fake_video_capture_path}")
+    }
+    if opts.autoplay_no_gesture {
+        flags.push("--autoplay-policy=no-user-gesture-required")
+    }
+    if !opts.insecure_origins_as_secure.is_empty() {
+        let joined: str = std.text.join(opts.insecure_origins_as_secure, ",")
+        flags.push("--unsafely-treat-insecure-origin-as-secure=$joined")
+    }
+    flags
+}
+
 /// Launches Chromium and connects to its DevTools WebSocket endpoint.
 pub fn launch(opts: LaunchOptions = LaunchOptions {}) -> Browser
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
@@ -54,39 +114,28 @@ pub fn launch(opts: LaunchOptions = LaunchOptions {}) -> Browser
         opts.executable_path.clone()
     }
 
-    let cmd: std.sys.Command = std.sys.command(exe)
-    let is_headless_shell: bool = exe.contains("headless-shell")
-    if opts.headless && !is_headless_shell {
-        std.sys.arg(mut cmd, "--headless=new")
+    // Validate fake capture files before creating temp user-data-dir so missing files leak nothing.
+    if !opts.fake_audio_capture_path.is_empty() {
+        let ok_audio: bool = std.sys.Fs.exists(opts.fake_audio_capture_path) catch {
+            e => fail Error.Io { message: "checking fake audio capture file ${opts.fake_audio_capture_path}: ${std.text.show(e)}" },
+        }
+        if !ok_audio {
+            fail Error.Launch { message: "fake audio capture file not found: ${opts.fake_audio_capture_path}" }
+        }
     }
-    std.sys.arg(mut cmd, "--remote-debugging-port=0")
-    std.sys.arg(mut cmd, "--allow-pre-commit-input")
-    std.sys.arg(mut cmd, "--no-first-run")
-    std.sys.arg(mut cmd, "--no-default-browser-check")
-    std.sys.arg(mut cmd, "--disable-background-networking")
-    std.sys.arg(mut cmd, "--disable-breakpad")
-    std.sys.arg(mut cmd, "--disable-crash-reporter")
-    std.sys.arg(mut cmd, "--disable-default-apps")
-    std.sys.arg(mut cmd, "--disable-extensions")
-    std.sys.arg(mut cmd, "--disable-sync")
-    std.sys.arg(mut cmd, "--disable-translate")
-    std.sys.arg(mut cmd, "--metrics-recording-only")
-    std.sys.arg(mut cmd, "--mute-audio")
-    std.sys.arg(mut cmd, "--hide-scrollbars")
-    std.sys.arg(mut cmd, "--disable-background-timer-throttling")
-    std.sys.arg(mut cmd, "--disable-backgrounding-occluded-windows")
-    std.sys.arg(mut cmd, "--disable-renderer-backgrounding")
-    std.sys.arg(mut cmd, "--disable-ipc-flooding-protection")
-    std.sys.arg(mut cmd, "--disable-component-update")
-    std.sys.arg(mut cmd, "--disable-domain-reliability")
-    std.sys.arg(mut cmd, "--disable-client-side-phishing-detection")
-    std.sys.arg(mut cmd, "--disable-hang-monitor")
-    std.sys.arg(mut cmd, "--disable-popup-blocking")
-    std.sys.arg(mut cmd, "--disable-prompt-on-repost")
-    std.sys.arg(mut cmd, "--disable-features=Translate,AcceptCHFrame,MediaRouter,OptimizationHints,CalculateNativeWinOcclusion,ProcessPerSiteUpToMainFrameThreshold,IsolateSandboxedIframes")
-    std.sys.arg(mut cmd, "--password-store=basic")
-    std.sys.arg(mut cmd, "--use-mock-keychain")
-    std.sys.arg(mut cmd, "--no-service-autorun")
+    if !opts.fake_video_capture_path.is_empty() {
+        let ok_video: bool = std.sys.Fs.exists(opts.fake_video_capture_path) catch {
+            e => fail Error.Io { message: "checking fake video capture file ${opts.fake_video_capture_path}: ${std.text.show(e)}" },
+        }
+        if !ok_video {
+            fail Error.Launch { message: "fake video capture file not found: ${opts.fake_video_capture_path}" }
+        }
+    }
+
+    let cmd: std.sys.Command = std.sys.command(exe)
+    for flag in build_launch_flags(exe, opts) {
+        std.sys.arg(mut cmd, flag)
+    }
     let temp_user_data_dir: str = ""
     let user_dir: str = if !opts.user_data_dir.is_empty() {
         opts.user_data_dir.clone()
@@ -177,6 +226,9 @@ pub fn launch(opts: LaunchOptions = LaunchOptions {}) -> Browser
         conn: move conn,
         child: Option.Some(move child),
         temp_user_data_dir: move temp_user_data_dir,
+        context_media: Map.new(),
+        page_contexts: Map.new(),
+        media_guard_scripts: Map.new(),
     }
 }
 

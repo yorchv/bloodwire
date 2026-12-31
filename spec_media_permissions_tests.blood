@@ -1,0 +1,337 @@
+namespace bloodwire
+
+// End-to-end tests for headless media capture, playback, per-context permissions,
+// deterministic getUserMedia denial under fake_media, and insecure-origin-as-secure.
+
+priv fn media_launch_args() -> Vec<str> {
+    ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+}
+
+@inline
+priv fn with_media_spec_browser(
+    opts: LaunchOptions,
+    body: (str, mut Browser) -> () fails E,
+)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { Error, E }
+{
+    let state: SpecServerState = SpecServerState { root: "testdata", routes: Map.new() }
+    let shared_state: std.sync.Shared<std.sync.Mutex<SpecServerState>> = std.sync.Shared.new_mutex(move state)
+    defer { std.sync.Shared.release_mutex(move shared_state) }
+
+    let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+    defer { std.sync.Channel.release(move port_ch) }
+
+    scope {
+        let srv = fork {
+            let srv_state: std.sync.Shared<std.sync.Mutex<SpecServerState>> = shared_state.share()
+            run_spec_server(port_ch.sink(), move srv_state)
+        }
+        defer { srv.cancel() }
+        let port: u16 = port_ch.recv() catch {
+            std.sync.ChannelClosed {} => fail Error.Transport { message: "spec server failed to bind" },
+        }
+        if port == 0u16 {
+            fail Error.Transport { message: "spec server failed to bind port" }
+        }
+        let prefix: str = "http://localhost:$port"
+        let browser: Browser = launch(opts)?
+        defer { browser.close() }
+        body(prefix, mut browser)?
+    }
+}
+
+test "media capture: fake WAV capture + MediaRecorder + programmatic audio play" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let opts: LaunchOptions = LaunchOptions {
+            args: media_launch_args(),
+            timeout_ms: 20_000u64,
+            fake_media: true,
+            fake_audio_capture_path: "testdata/tone.wav",
+            autoplay_no_gesture: true,
+        }
+        with_media_spec_browser(opts) { prefix, mut b =>
+            let ctx: str = b.create_context()?
+            let p: Page = b.new_page(Option.Some(ctx.clone()))?
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+
+            let res: std.json.Value = p.evaluate(mut b, """
+(async () => {
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const hasAudioIn = devices.some(d => d.kind === 'audioinput');
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const mime = MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4'
+    : (MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '');
+  const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+  const chunks = [];
+  rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
+  const stopped = new Promise((resolve) => { rec.onstop = resolve; });
+  rec.start();
+  await new Promise((r) => setTimeout(r, 180));
+  rec.stop();
+  await stopped;
+  for (const t of stream.getTracks()) t.stop();
+  const blob = new Blob(chunks, { type: rec.mimeType || mime || 'audio/webm' });
+  const audio = new Audio(URL.createObjectURL(blob));
+  let played = false;
+  let playErr = '';
+  try {
+    await audio.play();
+    played = true;
+    audio.pause();
+  } catch (err) {
+    playErr = String(err && err.name ? err.name + ': ' + err.message : err);
+  }
+  return { hasAudioIn, size: blob.size, mime: rec.mimeType || mime, played, playErr };
+})()
+""", 15_000u64)?
+
+            assert val_bool(res, "hasAudioIn", false)
+            assert val_u64(res, "size", 0u64) > 0u64
+            assert val_bool(res, "played", false)
+            b.dispose_context(ctx)?
+        }?
+    }
+}
+
+test "media permissions: per-context Granted vs Denied isolation and live toggle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let opts: LaunchOptions = LaunchOptions {
+            args: media_launch_args(),
+            timeout_ms: 20_000u64,
+            fake_media: true,
+            fake_audio_capture_path: "testdata/tone.wav",
+            autoplay_no_gesture: true,
+        }
+        with_media_spec_browser(opts) { prefix, mut b =>
+            let c1: str = b.create_context()?
+            let c2: str = b.create_context()?
+
+            b.set_permission(prefix, "microphone", PermissionState.Granted, Option.Some(c1.clone()))?
+            b.set_permission(prefix, "microphone", PermissionState.Denied, Option.Some(c2.clone()))?
+
+            let p1: Page = b.new_page(Option.Some(c1.clone()))?
+            let _ = p1.goto(mut b, "$prefix/empty.html")?
+            let p2: Page = b.new_page(Option.Some(c2.clone()))?
+            let _ = p2.goto(mut b, "$prefix/empty.html")?
+
+            let probe_js: str = """
+(async () => {
+  const perm = (await navigator.permissions.query({ name: 'microphone' })).state;
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const tracks = s.getAudioTracks();
+    const live = tracks.length > 0 && tracks[0].readyState === 'live';
+    for (const t of s.getTracks()) t.stop();
+    return { perm, ok: true, live, errName: '' };
+  } catch (err) {
+    return { perm, ok: false, live: false, errName: String(err && err.name ? err.name : err) };
+  }
+})()
+"""
+
+            let r1: std.json.Value = p1.evaluate(mut b, probe_js, 10_000u64)?
+            assert val_str(r1, "perm") == "granted"
+            assert val_bool(r1, "ok", false)
+            assert val_bool(r1, "live", false)
+
+            let r2: std.json.Value = p2.evaluate(mut b, probe_js, 10_000u64)?
+            assert val_str(r2, "perm") == "denied"
+            assert !val_bool(r2, "ok", true)
+            assert val_str(r2, "errName") == "NotAllowedError"
+
+            // Flipping c2 back to Granted immediately restores live synthetic capture.
+            b.set_permission(prefix, "microphone", PermissionState.Granted, Option.Some(c2.clone()))?
+            let r2_after: std.json.Value = p2.evaluate(mut b, probe_js, 10_000u64)?
+            assert val_str(r2_after, "perm") == "granted"
+            assert val_bool(r2_after, "ok", false)
+            assert val_bool(r2_after, "live", false)
+
+            // Page.set_media_access can also deny/re-grant directly on a single page.
+            p2.set_media_access(mut b, PermissionState.Denied, PermissionState.Granted)?
+            let r2_page_denied: std.json.Value = p2.evaluate(mut b, probe_js, 10_000u64)?
+            assert val_str(r2_page_denied, "perm") == "denied"
+            assert !val_bool(r2_page_denied, "ok", true)
+            assert val_str(r2_page_denied, "errName") == "NotAllowedError"
+
+            // Context c1 remains completely unaffected.
+            let r1_still: std.json.Value = p1.evaluate(mut b, probe_js, 10_000u64)?
+            assert val_str(r1_still, "perm") == "granted"
+            assert val_bool(r1_still, "ok", false)
+
+            b.dispose_context(c1)?
+            b.dispose_context(c2)?
+        }?
+    }
+}
+
+test "media capture: missing fake capture files fail early without creating user_data_dir" {
+    provide { std.sys.Host } {
+        let nonce: u64 = std.sys.Clock.now()
+        let probe_dir: str = "/tmp/bloodwire-missing-check-$nonce"
+
+        let missing_audio: str = "/nonexistent/bloodwire-missing-audio.wav"
+        let audio_res: std.Result<Browser, Error> = try {
+            std.Result.Ok(launch(LaunchOptions {
+                args: media_launch_args(),
+                user_data_dir: probe_dir.clone(),
+                fake_media: true,
+                fake_audio_capture_path: missing_audio.clone(),
+            })?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        match move audio_res {
+            .Ok(b) => {
+                b.close()
+                assert false
+            },
+            .Err(e) => {
+                assert e.message().contains(missing_audio)
+            },
+        }
+        assert !(std.sys.Fs.exists(probe_dir) catch { std.sys.IoError { .. } => true })
+
+        let missing_video: str = "/nonexistent/bloodwire-missing-video.y4m"
+        let video_res: std.Result<Browser, Error> = try {
+            std.Result.Ok(launch(LaunchOptions {
+                args: media_launch_args(),
+                user_data_dir: probe_dir.clone(),
+                fake_media: true,
+                fake_video_capture_path: missing_video.clone(),
+            })?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        match move video_res {
+            .Ok(b) => {
+                b.close()
+                assert false
+            },
+            .Err(e) => {
+                assert e.message().contains(missing_video)
+            },
+        }
+        assert !(std.sys.Fs.exists(probe_dir) catch { std.sys.IoError { .. } => true })
+    }
+}
+
+test "media permissions: clear_permission_overrides resets geolocation, notifications, and microphone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let opts: LaunchOptions = LaunchOptions {
+            args: media_launch_args(),
+            timeout_ms: 20_000u64,
+            fake_media: true,
+            fake_audio_capture_path: "testdata/tone.wav",
+        }
+        with_media_spec_browser(opts) { prefix, mut b =>
+            let ctx: str = b.create_context()?
+            let p: Page = b.new_page(Option.Some(ctx.clone()))?
+            let _ = p.goto(mut b, "$prefix/empty.html")?
+
+            b.override_permissions(prefix, ["geolocation", "notifications"], Option.Some(ctx.clone()))?
+            b.set_permission(prefix, "microphone", PermissionState.Denied, Option.Some(ctx.clone()))?
+
+            let query_js: str = "(async () => ({ geo: (await navigator.permissions.query({ name: 'geolocation' })).state, notif: (await navigator.permissions.query({ name: 'notifications' })).state, mic: (await navigator.permissions.query({ name: 'microphone' })).state }))()"
+            let overridden: std.json.Value = p.evaluate(mut b, query_js, 10_000u64)?
+            assert val_str(overridden, "geo") == "granted"
+            assert val_str(overridden, "notif") == "granted"
+            assert val_str(overridden, "mic") == "denied"
+
+            b.clear_permission_overrides(Option.Some(ctx.clone()))?
+
+            let reset: std.json.Value = p.evaluate(mut b, query_js, 10_000u64)?
+            assert val_str(reset, "geo") != "granted"
+            assert val_str(reset, "notif") != "granted"
+            assert val_str(reset, "mic") != "denied"
+
+            // Microphone getUserMedia is unblocked again after reset.
+            let gum_ok: bool = p.evaluate(mut b, "(async () => { const s = await navigator.mediaDevices.getUserMedia({ audio: true }); for (const t of s.getTracks()) t.stop(); return true; })()", 10_000u64)?.as_bool() ?? false
+            assert gum_ok
+
+            b.dispose_context(ctx)?
+        }?
+    }
+}
+
+test "media capture: LaunchOptions media, autoplay, and insecure_origins_as_secure flags" {
+    let flags: Vec<str> = build_launch_flags("/usr/bin/chromium", LaunchOptions {
+        fake_media: true,
+        fake_audio_capture_path: "/tmp/a.wav",
+        fake_video_capture_path: "/tmp/v.y4m",
+        autoplay_no_gesture: true,
+        insecure_origins_as_secure: ["http://a.test", "http://b.test:8080"],
+    })
+    assert flags.contains("--use-fake-device-for-media-stream")
+    assert flags.contains("--use-fake-ui-for-media-stream")
+    assert flags.contains("--use-file-for-fake-audio-capture=/tmp/a.wav")
+    assert flags.contains("--use-file-for-fake-video-capture=/tmp/v.y4m")
+    assert flags.contains("--autoplay-policy=no-user-gesture-required")
+    assert flags.contains("--unsafely-treat-insecure-origin-as-secure=http://a.test,http://b.test:8080")
+
+    // fake_audio_capture_path implies --use-fake-device-for-media-stream even when fake_media is false.
+    let audio_only: Vec<str> = build_launch_flags("/usr/bin/chromium", LaunchOptions {
+        fake_audio_capture_path: "/tmp/a.wav",
+    })
+    assert audio_only.contains("--use-fake-device-for-media-stream")
+    assert !audio_only.contains("--use-fake-ui-for-media-stream")
+    assert audio_only.contains("--use-file-for-fake-audio-capture=/tmp/a.wav")
+}
+
+test "media capture: insecure_origins_as_secure exposes secure-context mediaDevices on plain http" {
+    provide { std.sys.Host } {
+        let exe: str = find_executable()?
+        let is_headless_shell: bool = exe.contains("headless-shell")
+        let origin: str = "http://bloodwire-insecure.test"
+
+        // Without the flag, plain http:// non-loopback origin is not a secure context.
+        let b_plain: Browser = launch(LaunchOptions {
+            args: media_launch_args(),
+            timeout_ms: 20_000u64,
+            fake_media: true,
+        })?
+        defer { b_plain.close() }
+        let c_plain: str = b_plain.create_context()?
+        let p_plain: Page = b_plain.new_page(Option.Some(c_plain.clone()))?
+        let r_plain: Map<str, StaticResponse> = Map.new()
+        r_plain.insert("/", StaticResponse {
+            status: 200i64,
+            content_type: "text/html",
+            body: std.bytes.of_str("<!doctype html><html><body>plain</body></html>"),
+        })
+        p_plain.set_fetch_routes(mut b_plain, FetchRoutes { origin: origin.clone(), routes: move r_plain })?
+        let _ = p_plain.goto(mut b_plain, "$origin/")?
+        let plain_secure: bool = p_plain.evaluate(mut b_plain, "window.isSecureContext", 10_000u64)?.as_bool() ?? true
+        assert !plain_secure
+        b_plain.dispose_context(c_plain)?
+
+        // With insecure_origins_as_secure, full Chrome (--headless=new) treats the plain http://
+        // origin as a secure context. (Note: chromium-headless-shell's HeadlessContentBrowserClient
+        // does not apply --unsafely-treat-insecure-origin-as-secure, though *.localhost is natively secure.)
+        let opts: LaunchOptions = LaunchOptions {
+            args: media_launch_args(),
+            timeout_ms: 20_000u64,
+            fake_media: true,
+            insecure_origins_as_secure: [origin.clone()],
+        }
+        let b: Browser = launch(opts)?
+        defer { b.close() }
+        let ctx: str = b.create_context()?
+        let p: Page = b.new_page(Option.Some(ctx.clone()))?
+        let target_origin: str = if is_headless_shell { "http://bloodwire.localhost" } else { origin.clone() }
+        let routes: Map<str, StaticResponse> = Map.new()
+        routes.insert("/", StaticResponse {
+            status: 200i64,
+            content_type: "text/html",
+            body: std.bytes.of_str("<!doctype html><html><body>secure origin check</body></html>"),
+        })
+        p.set_fetch_routes(mut b, FetchRoutes { origin: target_origin.clone(), routes: move routes })?
+
+        let _ = p.goto(mut b, "$target_origin/")?
+        let res: std.json.Value = p.evaluate(mut b, "({ secure: window.isSecureContext, hasGum: Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function') })", 10_000u64)?
+        assert val_bool(res, "secure", false)
+        assert val_bool(res, "hasGum", false)
+
+        b.dispose_context(ctx)?
+    }
+}

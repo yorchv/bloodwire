@@ -24,7 +24,7 @@ Package {
     deps: [
         Dep {
             name: "bloodwire"
-            source: .Git { url: "https://github.com/yorchv/bloodwire", tag: "v0.1.1" }
+            source: .Git { url: "https://github.com/yorchv/bloodwire", tag: "v0.2.0" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
         }
     ]
@@ -40,7 +40,7 @@ Package {
 Or preview the required capabilities and grants with the CLI:
 
 ```sh
-blood pkg add github:yorchv/bloodwire@v0.1.1 --dry-run
+blood pkg add github:yorchv/bloodwire@v0.2.0 --dry-run
 ```
 
 ## Quick Start
@@ -89,7 +89,7 @@ pub fn main() -> u8 {
 
 ## Features
 
-- **Browser & Contexts:** `launch`, `Browser.connect`, isolated `BrowserContext`s, cookies, permissions (`override_permissions`), download behavior (`set_download_behavior`), multi-page management.
+- **Browser & Contexts:** `launch` (with headless `fake_media`, `fake_audio_capture_path`, `fake_video_capture_path`, `autoplay_no_gesture`, `insecure_origins_as_secure`), `Browser.connect`, isolated `BrowserContext`s, cookies, per-context permissions (`override_permissions`, `set_permission`, `clear_permission_overrides`, `Page.set_media_access`), download behavior (`set_download_behavior`), multi-page management.
 - **Navigation & Waiting:** `goto`, `reload`, `go_back`, `go_forward`, `set_content`, `wait_for_selector`, `wait_for_function`, `wait_for_navigation`, `wait_for_request`, `wait_for_response`, `wait_for_frame`.
 - **Selectors & Locators:** CSS, `text/` / `::-p-text(...)`, `xpath/` / `::-p-xpath(...)`, `aria/` / `::-p-aria(...)`, shadow-piercing `>>>`, `Page.locator` with auto-waiting `click`, `fill`, `hover`, `scroll`, `wait`, `map`.
 - **Handles & Evaluation:** `evaluate`, `evaluate_handle`, `JSHandle`, `ElementHandle` (`click`, `focus`, `type_text`, `hover`, `tap`, `bounding_box`, `upload_file`, `screenshot`), `query_objects`, `evaluate_on_new_document` / `remove_script_to_evaluate_on_new_document`, BFCache-safe `expose_function` / `remove_exposed_function`.
