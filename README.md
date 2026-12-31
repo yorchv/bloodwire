@@ -24,7 +24,7 @@ Package {
     deps: [
         Dep {
             name: "bloodwire"
-            source: .Git { url: "https://github.com/yorchv/bloodwire", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/yorchv/bloodwire", tag: "v0.1.1" }
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
         }
     ]
@@ -40,7 +40,7 @@ Package {
 Or preview the required capabilities and grants with the CLI:
 
 ```sh
-blood pkg add github:yorchv/bloodwire@v0.1.0 --dry-run
+blood pkg add github:yorchv/bloodwire@v0.1.1 --dry-run
 ```
 
 ## Quick Start

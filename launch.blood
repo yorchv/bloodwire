@@ -87,6 +87,7 @@ pub fn launch(opts: LaunchOptions = LaunchOptions {}) -> Browser
     std.sys.arg(mut cmd, "--password-store=basic")
     std.sys.arg(mut cmd, "--use-mock-keychain")
     std.sys.arg(mut cmd, "--no-service-autorun")
+    let temp_user_data_dir: str = ""
     let user_dir: str = if !opts.user_data_dir.is_empty() {
         opts.user_data_dir.clone()
     } else {
@@ -99,6 +100,7 @@ pub fn launch(opts: LaunchOptions = LaunchOptions {}) -> Browser
         std.sys.Fs.make_dir_all(dir) catch {
             e => fail Error.Io { message: "creating user data dir $dir: ${std.text.show(e)}" },
         }
+        temp_user_data_dir = dir.clone()
         dir
     }
     std.sys.arg(mut cmd, "--user-data-dir=$user_dir")
@@ -107,7 +109,10 @@ pub fn launch(opts: LaunchOptions = LaunchOptions {}) -> Browser
     }
 
     let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
-        e => fail Error.Launch { message: "failed to spawn $exe: ${std.text.show(e)}" },
+        e => {
+            remove_temp_dir(temp_user_data_dir)
+            fail Error.Launch { message: "failed to spawn $exe: ${std.text.show(e)}" }
+        },
     }
     // Close child stdin immediately; Chromium doesn't read it.
     child.close_stdin()
@@ -119,6 +124,7 @@ pub fn launch(opts: LaunchOptions = LaunchOptions {}) -> Browser
         let now: u64 = std.sys.Clock.now()
         if now >= deadline {
             child.abort()
+            remove_temp_dir(temp_user_data_dir)
             let tail: str = stderr_buf.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
             fail Error.Timeout { what: "waiting for DevTools listening URL (stderr: $tail)" }
         }
@@ -131,6 +137,7 @@ pub fn launch(opts: LaunchOptions = LaunchOptions {}) -> Browser
                     0u64
                 } else {
                     child.abort()
+                    remove_temp_dir(temp_user_data_dir)
                     fail Error.Launch { message: "reading Chromium stderr failed: ${std.text.show(e)}" }
                 }
             },
@@ -148,6 +155,7 @@ pub fn launch(opts: LaunchOptions = LaunchOptions {}) -> Browser
             if exited is .Some(ex) {
                 let tail: str = stderr_buf.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
                 child.abort()
+                remove_temp_dir(temp_user_data_dir)
                 fail Error.Launch { message: "Chromium exited early (${std.text.show(ex)}): $tail" }
             }
         }
@@ -160,6 +168,7 @@ pub fn launch(opts: LaunchOptions = LaunchOptions {}) -> Browser
     let conn: CdpConnection = CdpConnection.connect(ws_url, rem_ms) catch {
         err => {
             child.abort()
+            remove_temp_dir(temp_user_data_dir)
             fail err
         },
     }
@@ -167,5 +176,14 @@ pub fn launch(opts: LaunchOptions = LaunchOptions {}) -> Browser
     Browser {
         conn: move conn,
         child: Option.Some(move child),
+        temp_user_data_dir: move temp_user_data_dir,
+    }
+}
+
+priv fn remove_temp_dir(dir: str) needs { std.sys.Fs } {
+    if !dir.is_empty() {
+        let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
     }
 }

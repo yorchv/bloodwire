@@ -5,6 +5,7 @@ namespace bloodwire
 pub struct Browser {
     pub conn: CdpConnection,
     priv child: Option<std.sys.IoChild>,
+    priv temp_user_data_dir: str,
 }
 
 /// Connects to an already-running Chrome instance by WebSocket URL.
@@ -16,6 +17,7 @@ pub fn Browser.connect(ws_url: str, timeout_ms: u64 = 10_000u64) -> Browser
     Browser {
         conn: move conn,
         child: Option.None,
+        temp_user_data_dir: "",
     }
 }
 
@@ -208,13 +210,14 @@ pub fn Browser.set_cookies(mut b: Browser, context_id: Option<str>, cookies: [Co
     let _ = b.send("Storage.setCookies", params)?
 }
 
-/// Gracefully closes the browser. For a launched browser, sends `Browser.close` and reaps
-/// the child process; for a connected client (`Browser.connect`), disconnects its WebSocket
-/// without terminating the shared browser process.
+/// Gracefully closes the browser. For a launched browser, sends `Browser.close`, reaps
+/// the child process, and removes any auto-created temporary user data directory; for a
+/// connected client (`Browser.connect`), disconnects its WebSocket without terminating
+/// the shared browser process.
 pub fn Browser.close(move b: Browser)
-    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
-    let Browser { conn, child } = move b
+    let Browser { conn, child, temp_user_data_dir } = move b
     match move child {
         .Some(ch) => {
             let _ = try { conn.send(Option.None, "Browser.close", "{}", 2_000u64)? } catch {
@@ -231,6 +234,11 @@ pub fn Browser.close(move b: Browser)
             } else {
                 ch.abort()
             }
+            if !temp_user_data_dir.is_empty() {
+                let _ = try { std.sys.Fs.remove_tree(temp_user_data_dir)?; true } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
         },
         .None => {
             conn.close(1_000u64)
@@ -238,14 +246,22 @@ pub fn Browser.close(move b: Browser)
     }
 }
 
-/// Immediately aborts the browser connection and kills the child process.
+/// Immediately aborts the browser connection, kills the child process, and removes any
+/// auto-created temporary user data directory.
 pub fn Browser.abort(move b: Browser)
-    needs { std.sys.Process, std.sys.Net, std.sys.Poll }
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll }
 {
-    let Browser { conn, child } = move b
+    let Browser { conn, child, temp_user_data_dir } = move b
     conn.abort()
     match move child {
-        .Some(ch) => ch.abort(),
+        .Some(ch) => {
+            ch.abort()
+            if !temp_user_data_dir.is_empty() {
+                let _ = try { std.sys.Fs.remove_tree(temp_user_data_dir)?; true } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+        },
         .None => (),
     }
 }

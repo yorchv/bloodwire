@@ -2,7 +2,7 @@ namespace bloodwire
 
 /// Version of the bloodwire library.
 pub fn version() -> str {
-    "0.1.0"
+    "0.1.1"
 }
 
 /// All errors produced by bloodwire.
